@@ -1,0 +1,529 @@
+"""HTTP routing and JSON adaptation for the observatory backend.
+
+The routing core is a pure function ``handle_request`` so the same contract is
+served by the stdlib ``http.server`` entry point and by the optional WSGI
+adapter in :mod:`observatory.wsgi`.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import timeutil as tu
+from .engine import ObservatoryService, ServiceError
+from .model import grant_dict, group_dict, shot_dict
+
+VERSION = "1.0.0"
+
+ENDPOINT_CATALOG = [
+    ("GET", "/health", "liveness/readiness probe"),
+    ("GET", "/", "service index and endpoint catalog"),
+    ("GET", "/openapi.json", "machine-readable API contract summary"),
+    ("POST", "/api/groups", "register an observation group"),
+    ("GET", "/api/groups", "list groups"),
+    ("GET", "/api/groups/{group_id}", "group detail"),
+    ("POST", "/api/plans", "submit a mosaic plan (requirements + windows)"),
+    ("GET", "/api/plans", "list plans with progress"),
+    ("GET", "/api/plans/{plan_id}", "plan progress, missing grids and its schedule"),
+    ("POST", "/api/plans/{plan_id}/requirements", "append requirements to a plan"),
+    ("GET", "/api/progress", "progress of every plan"),
+    ("POST", "/api/devices", "register/update a device (filters, change time, windows)"),
+    ("GET", "/api/devices", "list devices with calendars and active shots"),
+    ("GET", "/api/devices/{device_id}", "device detail"),
+    ("POST", "/api/devices/{device_id}/windows", "append availability windows"),
+    ("POST", "/api/devices/{device_id}/downtime", "report a device downtime window"),
+    ("POST", "/api/device-intervals", "add an availability/downtime interval"),
+    ("POST", "/api/downtime", "report downtime (body carries device_id)"),
+    ("POST", "/api/share-grants", "create a bilateral share permission between groups"),
+    ("GET", "/api/share-grants", "list share grants"),
+    ("POST", "/api/share-grants/{grant_id}/withdraw", "withdraw a share permission"),
+    ("DELETE", "/api/share-grants/{grant_id}", "withdraw a share permission"),
+    ("POST", "/api/share-grants/withdraw", "withdraw by grant_id or group pair"),
+    ("POST", "/api/schedule", "run the optimiser and return the remaining schedule"),
+    ("GET", "/api/schedule", "current directly-usable remaining schedule + objective"),
+    ("GET", "/api/state", "full station snapshot"),
+    ("GET", "/api/shots", "list shutter records (filters: status, device_id, plan_id)"),
+    ("GET", "/api/shots/{shot_id}", "one shutter/commitment record"),
+    ("POST", "/api/shots/{shot_id}/start", "accept a shutter start receipt (device mutex)"),
+    ("POST", "/api/start-receipts", "start receipt by shot_id or device matching"),
+    ("POST", "/api/shots/{shot_id}/result", "supplement a result/QC report"),
+    ("POST", "/api/results", "result report by shot_id or matching exposure"),
+    ("GET", "/api/events", "recent audit events"),
+]
+
+
+def _json_safe(obj: Any) -> Any:
+    if isinstance(obj, float):
+        # Keep floats clean.
+        return obj
+    return obj
+
+
+def json_response(status: int, payload: Any) -> Tuple[int, bytes, Dict[str, str]]:
+    body = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2, default=str)
+    return status, body.encode("utf-8"), {"Content-Type": "application/json; charset=utf-8"}
+
+
+def error_response(exc: Exception) -> Tuple[int, bytes, Dict[str, str]]:
+    if isinstance(exc, ServiceError):
+        payload = {"error": {"code": exc.code, "message": exc.message, "status": exc.status}}
+        return json_response(exc.status, payload)
+    if isinstance(exc, (ValueError, TypeError, KeyError, json.JSONDecodeError)):
+        payload = {"error": {"code": "validation_error", "message": str(exc), "status": 400}}
+        return json_response(400, payload)
+    traceback.print_exc()
+    payload = {"error": {"code": "internal_error", "message": str(exc), "status": 500}}
+    return json_response(500, payload)
+
+
+def _route(pattern: str, path: str) -> Optional[Dict[str, str]]:
+    rx = "^" + re.sub(r"\{([a-zA-Z_]+)\}", r"(?P<\1>[^/]+)", pattern) + "/?$"
+    m = re.match(rx, path)
+    return m.groupdict() if m else None
+
+
+def _norm_path(path: str) -> str:
+    p = unquote(path.split("?", 1)[0])
+    # Accept /api/v1 prefix and a few Chinese resource aliases.
+    if p.startswith("/api/v1"):
+        p = p[len("/api/v1"):] or "/"
+    cn = {
+        "/计划": "/api/plans", "/计划提交": "/api/plans",
+        "/设备": "/api/devices", "/排程": "/api/schedule",
+        "/启动回执": "/api/start-receipts", "/启动": "/api/start-receipts",
+        "/结果": "/api/results", "/结果补报": "/api/results",
+        "/共享许可": "/api/share-grants", "/共享": "/api/share-grants",
+        "/进度": "/api/progress", "/状态": "/api/state",
+        "/组": "/api/groups", "/停用时窗": "/api/downtime",
+    }
+    cn_candidates = [p]
+    if p.startswith("/api/"):
+        cn_candidates.append(p[4:])  # also match "/进度" for "/api/进度"
+    for cand in cn_candidates:
+        matched = False
+        for k, v in cn.items():
+            if cand == k or cand.startswith(k + "/"):
+                rest = cand[len(k):]
+                p = v + rest
+                matched = True
+                break
+        if matched:
+            break
+    if not p.startswith("/api") and p not in ("/", "/health", "/openapi.json", "/index"):
+        # Bare resource aliases.
+        bare = {
+            "/plans": "/api/plans", "/groups": "/api/groups",
+            "/devices": "/api/devices", "/schedule": "/api/schedule",
+            "/progress": "/api/progress", "/state": "/api/state",
+            "/shots": "/api/shots", "/grants": "/api/share-grants",
+            "/share-grants": "/api/share-grants", "/results": "/api/results",
+            "/start-receipts": "/api/start-receipts",
+        }
+        if p in bare:
+            p = bare[p]
+        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts)(/|$)", p):
+            head, _, rest = p.strip("/").partition("/")
+            mapping = {"plans": "/api/plans", "groups": "/api/groups",
+                       "devices": "/api/devices", "schedule": "/api/schedule",
+                       "progress": "/api/progress", "state": "/api/state",
+                       "shots": "/api/shots", "grants": "/api/share-grants",
+                       "share-grants": "/api/share-grants", "results": "/api/results",
+                       "start-receipts": "/api/start-receipts"}
+            p = mapping[head] + ("/" + rest if rest else "")
+    return p
+
+
+def handle_request(service: ObservatoryService, method: str, raw_path: str,
+                   query: Dict[str, list], body: Any) -> Tuple[int, Any]:
+    """Dispatch one request. Returns (http_status, json_serialisable_payload)."""
+    path = _norm_path(urlsplit(raw_path).path)
+    q = {k: v[0] if isinstance(v, list) and v else v for k, v in query.items()}
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        raise ServiceError(400, "bad_request", "JSON request body must be an object")
+    now_override = tu.parse_time(q.get("now") or body.get("now")) if (q.get("now") or body.get("now")) else None
+
+    def qint(name, default=None):
+        try:
+            return int(q[name]) if name in q else default
+        except (TypeError, ValueError):
+            return default
+
+    # -- index / docs ----------------------------------------------------
+    if method == "GET" and path in ("/", "/index", "/api", "/api/"):
+        return 200, {
+            "service": "shared-school-observatory-backend",
+            "version": VERSION,
+            "description": "Multi-school mosaic planning, shareable exposures, "
+                           "device scheduling, start/result receipts and restart-safe state.",
+            "time": tu.isoformat(tu.now_epoch()),
+            "db": service.store.db_path,
+            "endpoints": [{"method": m, "path": p, "description": d} for m, p, d in ENDPOINT_CATALOG],
+            "api_docs": "/openapi.json",
+        }
+    if method == "GET" and path in ("/health", "/healthz", "/ping", "/api/health", "/api/healthz"):
+        return 200, {"status": "ok", "version": VERSION, "time": tu.isoformat(tu.now_epoch()),
+                     "db": service.store.db_path, "tables": "sqlite"}
+    if method == "GET" and path == "/openapi.json":
+        return 200, OPENAPI
+
+    # -- groups ----------------------------------------------------------
+    if path == "/api/groups":
+        if method == "POST":
+            return 201, {"ok": True, "group": service.create_group(body)}
+        if method == "GET":
+            groups = [group_dict(g) for g in service.store.list_groups()]
+            return 200, {"groups": groups, "items": groups, "data": groups, "count": len(groups)}
+    m = _route("/api/groups/{gid}", path)
+    if m and method == "GET":
+        row = service.store.get_group(m["gid"])
+        if not row:
+            raise ServiceError(404, "group_not_found", f"unknown group {m['gid']}")
+        return 200, M_group(row)
+
+    # -- plans -----------------------------------------------------------
+    if path == "/api/plans":
+        if method == "POST":
+            detail = service.create_plan(body, now=now_override)
+            prog = detail["plan"]
+            return 201, {"ok": True, **prog, "plan": prog, "schedule": detail["schedule"]}
+        if method == "GET":
+            plans = [service.plan_progress(p["plan_id"]) for p in service.store.list_plans()]
+            return 200, {"plans": plans, "items": plans, "data": plans, "count": len(plans)}
+    if path == "/api/plans/progress" and method == "GET":
+        plans = [service.plan_progress(p["plan_id"], now=now_override)
+                 for p in service.store.list_plans()]
+        return 200, {"plans": plans, "items": plans,
+                     "all_complete": all(p["complete"] for p in plans) if plans else True}
+    m = _route("/api/plans/{pid}/requirements", path)
+    if m and method == "POST":
+        pid = m["pid"]
+        plan = service.store.get_plan(pid)
+        if not plan:
+            raise ServiceError(404, "plan_not_found", f"unknown plan {pid}")
+        reqs = body.get("requirements") or body.get("grids") or body.get("items") or [body]
+        merged = {"plan_id": pid, "group_id": plan["group_id"], "requirements": reqs}
+        detail = service.create_plan(merged, now=now_override)
+        prog = detail["plan"]
+        return 201, {"ok": True, **prog, "plan": prog, "schedule": detail["schedule"]}
+    m = _route("/api/plans/{pid}/progress", path)
+    if m and method == "GET":
+        prog = service.plan_progress(m["pid"], now=now_override)
+        return 200, {**prog, "plan": prog}
+    m = _route("/api/plans/{pid}", path)
+    if m and method == "GET":
+        pid = m["pid"]
+        prog = service.plan_progress(pid, now=now_override)
+        view = service.schedule_view(now=now_override)
+        sched = [s for s in view["schedule"]
+                 if any(a.get("plan_id") == pid for a in s.get("attribution", []))]
+        return 200, {**prog, "plan": prog, "schedule": sched}
+
+    if path == "/api/progress" and method == "GET":
+        plans = [service.plan_progress(p["plan_id"], now=now_override)
+                 for p in service.store.list_plans()]
+        return 200, {"plans": plans, "items": plans,
+                     "all_complete": all(p["complete"] for p in plans) if plans else True}
+
+    # -- devices ---------------------------------------------------------
+    if path == "/api/devices":
+        if method == "POST" or method == "PUT":
+            d = service.register_device(body, now=now_override)
+            return 200, {"ok": True, "device": d, **d}
+        if method == "GET":
+            devs = [service.device_detail(d["device_id"]) for d in service.store.list_devices()]
+            return 200, {"devices": devs, "items": devs, "data": devs, "count": len(devs)}
+    m = _route("/api/devices/{did}/windows", path)
+    if m and method == "POST":
+        body = dict(body)
+        body.setdefault("device_id", m["did"])
+        rows = service.add_intervals(body, force_kind="available", now=now_override)
+        return 201, {"ok": True, "intervals": rows, "device": service.device_detail(m["did"])}
+    m = _route("/api/devices/{did}/downtime", path)
+    if m and method == "POST":
+        body = dict(body)
+        body.setdefault("device_id", m["did"])
+        rows = service.add_downtime(body, now=now_override)
+        return 201, {"ok": True, "downtime_windows": rows, "intervals": rows,
+                     "device": service.device_detail(m["did"])}
+    m = _route("/api/devices/{did}/start", path)
+    if m and method == "POST":
+        body = dict(body)
+        body.setdefault("device_id", m["did"])
+        res = service.start_receipt(body, now=now_override)
+        return 200, {"ok": True, **res["shot"], "shot": res["shot"],
+                     "accepted": res["accepted"], "idempotent": res.get("idempotent", False)}
+    m = _route("/api/devices/{did}", path)
+    if m and method == "GET":
+        return 200, service.device_detail(m["did"])
+    if path == "/api/device-intervals" and method == "POST":
+        rows = service.add_intervals(body, now=now_override)
+        return 201, {"ok": True, "intervals": rows}
+    if path == "/api/device-intervals" and method == "GET":
+        did = q.get("device_id")
+        rows = service.store.list_intervals(did)
+        out = [{"interval_id": r["interval_id"], "device_id": r["device_id"],
+                "kind": r["kind"], "start": tu.isoformat(r["start"]),
+                "end": tu.isoformat(r["end"]), "start_epoch": r["start"],
+                "end_epoch": r["end"], "note": r.get("note")} for r in rows]
+        return 200, {"intervals": out, "items": out}
+    if path == "/api/downtime" and method == "POST":
+        rows = service.add_downtime(body, now=now_override)
+        return 201, {"ok": True, "downtime_windows": rows, "intervals": rows}
+    if path in ("/api/outages", "/api/outage", "/api/maintenance") and method == "POST":
+        rows = service.add_downtime(body, now=now_override)
+        return 201, {"ok": True, "downtime_windows": rows, "intervals": rows}
+
+    # -- share grants ----------------------------------------------------
+    if path in ("/api/share-grants", "/api/grants", "/api/shares",
+                "/api/sharing", "/api/share"):
+        if method == "POST":
+            g = service.create_grant(body, now=now_override)
+            return 201, {"ok": True, "grant": g, **g}
+        if method == "GET":
+            grants = [grant_dict(g) for g in service.store.list_grants()]
+            active = [g for g in grants if g["active"]]
+            return 200, {"share_grants": grants, "grants": grants, "shares": grants,
+                         "active": active, "items": grants, "count": len(grants)}
+    for base in ("/api/share-grants", "/api/grants", "/api/shares",
+                "/api/sharing", "/api/share"):
+        m = _route(base + "/{gid}/withdraw", path)
+        if m and method == "POST":
+            revoked = service.withdraw_grant(grant_id=m["gid"], now=now_override)
+            return 200, {"ok": True, "revoked": revoked, "grant": revoked[0]}
+        m = _route(base + "/{gid}", path)
+        if m and method == "DELETE":
+            revoked = service.withdraw_grant(grant_id=m["gid"], now=now_override)
+            return 200, {"ok": True, "revoked": revoked, "grant": revoked[0]}
+    if path in ("/api/share-grants/withdraw", "/api/grants/withdraw",
+                "/api/shares/withdraw", "/api/sharing/withdraw",
+                "/api/share/withdraw") and method == "POST":
+        revoked = service.withdraw_grant(body=body, now=now_override)
+        return 200, {"ok": True, "revoked": revoked, "grant": revoked[0]}
+
+    # -- scheduling ------------------------------------------------------
+    if path in ("/api/schedule", "/api/schedule/run", "/api/scheduling/run",
+                "/api/schedule/generate", "/api/plans/schedule",
+                "/api/schedules", "/api/scheduling"):
+        if method == "POST":
+            view = service.replan(now=now_override)
+            return 200, {"ok": True, **view}
+        if method == "GET":
+            view = service.schedule_view(now=now_override)
+            return 200, view
+    if path in ("/api/schedule/remaining", "/api/remaining-schedule", "/api/remaining") and method == "GET":
+        view = service.schedule_view(now=now_override)
+        return 200, {"schedule": view["schedule"], "commitments": view["schedule"],
+                     "objective": view["objective"], "now": view["now_iso"]}
+
+    if path in ("/api/state", "/api/observatory/state", "/api/overview",
+                "/api/snapshot", "/api/status") and method == "GET":
+        return 200, service.full_state(now=now_override)
+
+    # -- shots / receipts / results -------------------------------------
+    if path == "/api/shots" and method == "GET":
+        status = q.get("status")
+        did = q.get("device_id") or q.get("device")
+        rows = service.store.list_shots(status=status, device_id=did)
+        pid = q.get("plan_id")
+        out = []
+        for r in rows:
+            d = shot_dict(r)
+            if pid and not any(a.get("plan_id") == pid for a in d["attribution"]):
+                continue
+            out.append(d)
+        return 200, {"shots": out, "items": out, "data": out, "count": len(out)}
+    m = _route("/api/shots/{sid}/start", path)
+    if m and method == "POST":
+        res = service.start_receipt(dict(body, shot_id=m["sid"]), now=now_override)
+        return 200, {"ok": True, **res["shot"], "shot": res["shot"],
+                     "accepted": res["accepted"], "idempotent": res.get("idempotent", False)}
+    m = _route("/api/shots/{sid}/start-receipt", path)
+    if m and method == "POST":
+        res = service.start_receipt(dict(body, shot_id=m["sid"]), now=now_override)
+        return 200, {"ok": True, **res["shot"], "shot": res["shot"], "accepted": True}
+    m = _route("/api/shots/{sid}/result", path)
+    if m and method == "POST":
+        res = service.report_result(dict(body, shot_id=m["sid"]), now=now_override)
+        return 200, {"ok": True, **res}
+    m = _route("/api/shots/{sid}/report", path)
+    if m and method == "POST":
+        res = service.report_result(dict(body, shot_id=m["sid"]), now=now_override)
+        return 200, {"ok": True, **res}
+    m = _route("/api/shots/{sid}/results", path)
+    if m and method == "POST":
+        res = service.report_result(dict(body, shot_id=m["sid"]), now=now_override)
+        return 200, {"ok": True, **res}
+    m = _route("/api/shots/{sid}/qc", path)
+    if m and method == "POST":
+        res = service.report_result(dict(body, shot_id=m["sid"]), now=now_override)
+        return 200, {"ok": True, **res}
+    m = _route("/api/shots/{sid}", path)
+    if m and method == "GET":
+        row = service.store.get_shot(m["sid"])
+        if not row:
+            raise ServiceError(404, "shot_not_found", f"unknown shot {m['sid']}")
+        return 200, shot_dict(row)
+
+    if path in ("/api/start-receipts", "/api/start-receipt", "/api/start", "/api/receipts") \
+            and method == "POST":
+        res = service.start_receipt(body, now=now_override)
+        return 200, {"ok": True, **res["shot"], "shot": res["shot"],
+                     "accepted": res["accepted"], "idempotent": res.get("idempotent", False)}
+    if path in ("/api/results", "/api/result-reports", "/api/result", "/api/exposures",
+                "/api/reports", "/api/quality-reports", "/api/qc", "/api/quality") and method == "POST":
+        res = service.report_result(body, now=now_override)
+        return 200, {"ok": True, **res}
+    if path in ("/api/results", "/api/exposures") and method == "GET":
+        rows = service.store.list_shots()
+        out = [shot_dict(r) for r in rows]
+        return 200, {"results": out, "exposures": out, "shots": out, "items": out,
+                     "count": len(out)}
+
+    if path == "/api/events" and method == "GET":
+        limit = qint("limit", 100) or 100
+        rows = service.store.query("SELECT * FROM events ORDER BY event_id DESC LIMIT ?", (limit,))
+        return 200, {"events": rows, "items": rows}
+
+    raise ServiceError(404, "not_found", f"no route for {method} {path}")
+
+
+OPENAPI = {
+    "openapi": "3.0.3",
+    "info": {"title": "Shared School Observatory API", "version": VERSION,
+             "description": "Stdlib-only Python HTTP backend. All times accept ISO-8601 "
+                            "or epoch seconds; outputs include ISO and epoch fields."},
+    "servers": [{"url": "http://localhost:8000"}],
+    "paths": {
+        "/api/plans": {"post": {"summary": "Submit mosaic plan",
+                                "requestBody": {"content": {"application/json": {"schema": {
+                                    "type": "object",
+                                    "required": ["group_id", "requirements"],
+                                    "properties": {
+                                        "plan_id": {"type": "string"},
+                                        "group_id": {"type": "string"},
+                                        "title": {"type": "string"},
+                                        "windows": {"type": "array", "items": {"type": "array"}},
+                                        "grid_windows": {"type": "object"},
+                                        "requirements": {"type": "array", "items": {"type": "object",
+                                            "required": ["grid_id", "filter", "min_exposure_sec"],
+                                            "properties": {
+                                                "req_id": {"type": "string"},
+                                                "grid_id": {"type": "string"},
+                                                "filter": {"type": "string"},
+                                                "min_exposure_sec": {"type": "number"},
+                                                "windows": {"type": "array",
+                                                            "items": {"type": "array"}}}}}}}}}}},
+                 "get": {"summary": "List plans with progress"}},
+        "/api/devices": {"post": {"summary": "Register device", "requestBody": {
+            "content": {"application/json": {"schema": {"type": "object",
+                "required": ["device_id"],
+                "properties": {"device_id": {"type": "string"}, "name": {"type": "string"},
+                                "filters": {"type": "array", "items": {"type": "string"}},
+                                "filter_change_sec": {"type": "number"},
+                                "initial_filter": {"type": "string"},
+                                "availability_windows": {"type": "array"},
+                                "downtime_windows": {"type": "array"}}}}}}}},
+        "/api/share-grants": {"post": {"summary": "Create group share agreement",
+            "requestBody": {"content": {"application/json": {"schema": {"type": "object",
+                "required": ["group_a", "group_b"],
+                "properties": {"group_a": {"type": "string"}, "group_b": {"type": "string"},
+                               "grid_id": {"type": "string"}, "filter": {"type": "string"},
+                               "requirement_ids": {"type": "array"}}}}}}}},
+        "/api/schedule": {"get": {"summary": "Remaining schedule + objective"},
+                          "post": {"summary": "Re-run optimiser"}},
+        "/api/shots/{shot_id}/start": {"post": {"summary": "Start receipt (device mutex)"}},
+        "/api/shots/{shot_id}/result": {"post": {"summary": "Result/QC report"}},
+        "/api/devices/{device_id}/downtime": {"post": {"summary": "Report downtime"}},
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# stdlib HTTP adapter
+# ---------------------------------------------------------------------------
+
+class ApiHandler(BaseHTTPRequestHandler):
+    service: Optional[ObservatoryService] = None
+    server_version = f"ObservatoryAPI/{VERSION}"
+
+    def log_message(self, fmt: str, *args) -> None:  # concise stderr log
+        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def _send(self, status: int, payload: Any, headers: Optional[Dict[str, str]] = None) -> None:
+        if headers is None:
+            status, body, headers = json_response(status, payload)
+        else:
+            body = payload if isinstance(payload, bytes) else json.dumps(
+                payload, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type,X-Now,Authorization")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _read_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > 32 * 1024 * 1024:
+            raise ServiceError(413, "payload_too_large", "request body exceeds 32 MiB")
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "json" in ctype or raw[:1] in (b"{", b"["):
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ServiceError(400, "invalid_json", f"invalid JSON body: {exc}")
+            if isinstance(parsed, list):
+                # Allow a bare list as a batch? Wrap not needed; reject object requirement.
+                return {"_batch": parsed}
+            return parsed if isinstance(parsed, dict) else {}
+        # Form-encoded fallback.
+        from urllib.parse import parse_qsl
+        return {k: v for k, v in parse_qsl(raw.decode("utf-8", "replace"))}
+
+    def _dispatch(self, method: str) -> None:
+        assert self.service is not None
+        try:
+            parts = urlsplit(self.path)
+            query = parse_qs(parts.query, keep_blank_values=True)
+            body = self._read_body()
+            status, payload = handle_request(self.service, method, self.path, query, body)
+            self._send(status, payload)
+        except Exception as exc:  # noqa: BLE001 - last-resort boundary
+            st, data, hdrs = error_response(exc)
+            self._send(st, data, hdrs)
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type,X-Now,Authorization")
+        self.send_header("Content-Length", "0")
+        self.end_headers()

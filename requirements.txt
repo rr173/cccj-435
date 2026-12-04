@@ -1,0 +1,7 @@
+# The observatory backend uses ONLY the Python 3.11 standard library
+# (http.server, sqlite3, json, threading, ...). No third-party packages are
+# required. This file is intentionally empty of dependencies.
+#
+# Run:   python3 server.py --port 8000
+#    or: python3 -m observatory --port 8000
+#    or: ./run.sh

@@ -1,0 +1,56 @@
+"""Minimal WSGI adapter so the same core can be hosted by a WSGI server.
+
+The project itself only needs the stdlib server (``python -m observatory``);
+this adapter is provided for environments that prefer ``app:application``.
+"""
+from __future__ import annotations
+
+import json
+import threading
+from typing import Any, Dict, Iterable, List
+from urllib.parse import parse_qs
+
+from .api import error_response, handle_request, json_response
+from .engine import ObservatoryService
+
+_service: "ObservatoryService | None" = None
+_service_lock = threading.Lock()
+
+
+def get_service() -> ObservatoryService:
+    global _service
+    if _service is None:
+        with _service_lock:
+            if _service is None:
+                _service = ObservatoryService()
+    return _service
+
+
+def application(environ: dict, start_response) -> Iterable[bytes]:
+    service = get_service()
+    method = environ.get("REQUEST_METHOD", "GET")
+    path = environ.get("PATH_INFO", "/")
+    query: Dict[str, List[str]] = parse_qs(
+        environ.get("QUERY_STRING", ""), keep_blank_values=True)
+
+    body: Any = {}
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        if length > 0:
+            raw = environ["wsgi.input"].read(length)
+            if raw:
+                body = json.loads(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        status, data, headers = error_response(exc)
+        start_response(f"{status} Bad Request", list(headers.items()))
+        return [data]
+
+    try:
+        status, payload = handle_request(service, method, path, query, body)
+        _, data, headers = json_response(status, payload)
+    except Exception as exc:  # noqa: BLE001
+        status, data, headers = error_response(exc)
+    reason = {200: "OK", 201: "Created", 400: "Bad Request", 404: "Not Found",
+              409: "Conflict", 500: "Internal Server Error"}.get(status, "OK")
+    start_response(f"{status} {reason}", list(headers.items()))
+    return [data]
