@@ -1,4 +1,4 @@
-.PHONY: run test compile clean
+.PHONY: run test compile clean demo-archive
 
 PYTHON ?= python3
 PORT ?= 8000
@@ -13,9 +13,13 @@ module-run:
 test:
 	$(PYTHON) tests/selftest.py
 	$(PYTHON) tests/objective_check.py
+	$(PYTHON) tests/archive_selftest.py
+
+demo-archive:
+	./examples/archive_demo.sh
 
 compile:
-	$(PYTHON) -m py_compile server.py main.py app.py observatory/*.py tests/selftest.py tests/objective_check.py
+	$(PYTHON) -m py_compile server.py main.py app.py observatory/*.py tests/selftest.py tests/objective_check.py tests/archive_selftest.py
 
 clean:
 	rm -f observatory.db observatory.db-wal observatory.db-shm

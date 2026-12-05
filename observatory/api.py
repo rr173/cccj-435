@@ -15,10 +15,11 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import timeutil as tu
+from .archive import ArchiveError
 from .engine import ObservatoryService, ServiceError
 from .model import grant_dict, group_dict, shot_dict
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 ENDPOINT_CATALOG = [
     ("GET", "/health", "liveness/readiness probe"),
@@ -54,6 +55,24 @@ ENDPOINT_CATALOG = [
     ("POST", "/api/shots/{shot_id}/result", "supplement a result/QC report"),
     ("POST", "/api/results", "result report by shot_id or matching exposure"),
     ("GET", "/api/events", "recent audit events"),
+    ("POST", "/api/archive-sites", "register an archive storage site (directory + byte quota)"),
+    ("GET", "/api/archive-sites", "list archive sites with usage and quota"),
+    ("GET", "/api/archive-sites/{site_id}", "archive site detail"),
+    ("POST", "/api/archive-sites/{site_id}", "update a site's byte quota"),
+    ("POST", "/api/archive-sites/{site_id}/decommission", "start decommissioning a site"),
+    ("GET", "/api/archive-sites/{site_id}/decommission", "decommission status for a site"),
+    ("POST", "/api/archive-sites/{site_id}/decommission/advance", "advance decommission by N steps"),
+    ("GET", "/api/decommission", "active decommission status"),
+    ("POST", "/api/decommission", "start a decommission (body carries site_id)"),
+    ("POST", "/api/decommission/advance", "advance the active decommission"),
+    ("POST", "/api/archives", "archive a raw frame (JSON base64 or octet-stream upload)"),
+    ("GET", "/api/archives", "list raw-frame archives"),
+    ("GET", "/api/archives/{archive_id}", "archive metadata (archive_id or shot_id)"),
+    ("DELETE", "/api/archives/{archive_id}", "abort an incomplete (storing) archive"),
+    ("GET", "/api/archives/{archive_id}/content", "download the verified raw frame bytes"),
+    ("GET", "/api/shots/{shot_id}/archive", "archive metadata for a shutter"),
+    ("POST", "/api/shots/{shot_id}/archive", "archive a raw frame for a shutter (JSON base64)"),
+    ("GET", "/api/shots/{shot_id}/archive/content", "download the raw frame by shutter"),
 ]
 
 
@@ -70,8 +89,11 @@ def json_response(status: int, payload: Any) -> Tuple[int, bytes, Dict[str, str]
 
 
 def error_response(exc: Exception) -> Tuple[int, bytes, Dict[str, str]]:
-    if isinstance(exc, ServiceError):
-        payload = {"error": {"code": exc.code, "message": exc.message, "status": exc.status}}
+    if isinstance(exc, (ServiceError, ArchiveError)):
+        err = {"code": exc.code, "message": exc.message, "status": exc.status}
+        if isinstance(exc, ArchiveError) and exc.details:
+            err["details"] = exc.details
+        payload = {"error": err}
         return json_response(exc.status, payload)
     if isinstance(exc, (ValueError, TypeError, KeyError, json.JSONDecodeError)):
         payload = {"error": {"code": "validation_error", "message": str(exc), "status": 400}}
@@ -87,6 +109,98 @@ def _route(pattern: str, path: str) -> Optional[Dict[str, str]]:
     return m.groupdict() if m else None
 
 
+# ---------------------------------------------------------------------------
+# Streaming raw-frame upload/download helpers (shared by the stdlib handler
+# and the WSGI adapter).  Bodies up to 512 MiB move in fixed-size chunks.
+# ---------------------------------------------------------------------------
+
+class LimitedReader:
+    """File-like wrapper that serves at most ``length`` bytes from a stream."""
+
+    def __init__(self, raw, length: int):
+        self.raw = raw
+        self.remaining = max(0, int(length))
+
+    def read(self, n: int = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        if n is None or n < 0 or n > self.remaining:
+            n = self.remaining
+        data = self.raw.read(n)
+        if not data:
+            self.remaining = 0
+            return b""
+        self.remaining -= len(data)
+        return data
+
+
+def match_upload_path(method: str, path: str) -> Optional[Dict[str, Any]]:
+    """Match a streaming raw-frame upload route; returns path params."""
+    if method not in ("POST", "PUT"):
+        return None
+    if re.match(r"^/api/archives/?$", path):
+        return {"shot_id": None}
+    m = re.match(r"^/api/shots/(?P<sid>[^/]+)/archive/?$", path)
+    if m:
+        return {"shot_id": m.group("sid")}
+    return None
+
+
+def match_download_path(method: str, path: str) -> Optional[str]:
+    """Match a raw-frame download route; returns the archive/shot key."""
+    if method != "GET":
+        return None
+    m = re.match(r"^/api/archives/(?P<key>[^/]+)/content/?$", path)
+    if m:
+        return m.group("key")
+    m = re.match(r"^/api/shots/(?P<key>[^/]+)/archive/content/?$", path)
+    if m:
+        return m.group("key")
+    return None
+
+
+def upload_meta(path_meta: Dict[str, Any], query: Dict[str, Any],
+                header_getter) -> Dict[str, Any]:
+    """Collect upload metadata from the path, query string and headers."""
+    meta: Dict[str, Any] = {}
+    if path_meta.get("shot_id"):
+        meta["shot_id"] = path_meta["shot_id"]
+
+    def qget(*names: str) -> Optional[str]:
+        for n in names:
+            v = query.get(n)
+            if isinstance(v, list):
+                v = v[0] if v else None
+            if v not in (None, ""):
+                return v
+        return None
+
+    for key, names in {
+        "shot_id": ("shot_id", "shot", "shotId", "shutter_id"),
+        "sha256": ("sha256", "sha", "digest", "content_sha256", "hash"),
+        "sites": ("sites", "allowed_sites", "site_ids", "allowed"),
+    }.items():
+        if key not in meta:
+            v = qget(*names)
+            if v is not None:
+                meta[key] = v
+    if header_getter is not None:
+        if "shot_id" not in meta:
+            v = header_getter("X-Shot-Id") or header_getter("X-Shutter-Id")
+            if v:
+                meta["shot_id"] = v
+        if "sha256" not in meta:
+            v = (header_getter("X-Content-Sha256") or header_getter("X-Sha256")
+                 or header_getter("X-Sha-256"))
+            if v:
+                meta["sha256"] = v
+        if "sites" not in meta:
+            v = header_getter("X-Allowed-Sites") or header_getter("X-Sites")
+            if v:
+                meta["sites"] = v
+    return meta
+
+
 def _norm_path(path: str) -> str:
     p = unquote(path.split("?", 1)[0])
     # Accept /api/v1 prefix and a few Chinese resource aliases.
@@ -100,6 +214,9 @@ def _norm_path(path: str) -> str:
         "/共享许可": "/api/share-grants", "/共享": "/api/share-grants",
         "/进度": "/api/progress", "/状态": "/api/state",
         "/组": "/api/groups", "/停用时窗": "/api/downtime",
+        "/原片": "/api/archives", "/归档": "/api/archives",
+        "/存储站": "/api/archive-sites", "/站点": "/api/archive-sites",
+        "/撤站": "/api/decommission",
     }
     cn_candidates = [p]
     if p.startswith("/api/"):
@@ -123,17 +240,22 @@ def _norm_path(path: str) -> str:
             "/shots": "/api/shots", "/grants": "/api/share-grants",
             "/share-grants": "/api/share-grants", "/results": "/api/results",
             "/start-receipts": "/api/start-receipts",
+            "/archives": "/api/archives", "/sites": "/api/archive-sites",
+            "/archive-sites": "/api/archive-sites", "/decommission": "/api/decommission",
         }
         if p in bare:
             p = bare[p]
-        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts)(/|$)", p):
+        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts|archives|sites|archive-sites|decommission)(/|$)", p):
             head, _, rest = p.strip("/").partition("/")
             mapping = {"plans": "/api/plans", "groups": "/api/groups",
                        "devices": "/api/devices", "schedule": "/api/schedule",
                        "progress": "/api/progress", "state": "/api/state",
                        "shots": "/api/shots", "grants": "/api/share-grants",
                        "share-grants": "/api/share-grants", "results": "/api/results",
-                       "start-receipts": "/api/start-receipts"}
+                       "start-receipts": "/api/start-receipts",
+                       "archives": "/api/archives", "sites": "/api/archive-sites",
+                       "archive-sites": "/api/archive-sites",
+                       "decommission": "/api/decommission"}
             p = mapping[head] + ("/" + rest if rest else "")
     return p
 
@@ -391,6 +513,83 @@ def handle_request(service: ObservatoryService, method: str, raw_path: str,
         rows = service.store.query("SELECT * FROM events ORDER BY event_id DESC LIMIT ?", (limit,))
         return 200, {"events": rows, "items": rows}
 
+    # -- raw-frame archive sites ------------------------------------------
+    if path == "/api/archive-sites":
+        if method == "POST":
+            view, created = service.archives.register_site(body)
+            return (201 if created else 200), {"ok": True, "site": view, **view}
+        if method == "GET":
+            sites = service.archives.list_sites()
+            return 200, {"sites": sites, "items": sites, "data": sites,
+                         "count": len(sites)}
+    m = _route("/api/archive-sites/{sid}/decommission/advance", path)
+    if m and method == "POST":
+        steps = body.get("steps", q.get("steps", 1))
+        if body.get("all") or q.get("all") in ("1", "true", "yes"):
+            steps = 1_000_000
+        try:
+            steps = int(steps)
+        except (TypeError, ValueError):
+            steps = 1
+        view = service.archives.advance(site_id=m["sid"], steps=steps)
+        return 200, {"ok": True, "decommission": view, **view}
+    m = _route("/api/archive-sites/{sid}/decommission", path)
+    if m and method == "POST":
+        view = service.archives.start_decommission(m["sid"])
+        return 201, {"ok": True, "decommission": view, **view}
+    if m and method == "GET":
+        return 200, service.archives.decommission_status(site_id=m["sid"])
+    m = _route("/api/archive-sites/{sid}", path)
+    if m and method == "GET":
+        view = service.archives.site_view_by_id(m["sid"])
+        return 200, {"site": view, **view}
+    if m and method == "POST":
+        view = service.archives.update_site(m["sid"], body)
+        return 200, {"ok": True, "site": view, **view}
+    if path == "/api/decommission":
+        if method == "POST":
+            site_id = body.get("site_id") or body.get("site") or body.get("id")
+            if not site_id:
+                raise ServiceError(400, "site_id_required", "site_id is required")
+            view = service.archives.start_decommission(str(site_id))
+            return 201, {"ok": True, "decommission": view, **view}
+        if method == "GET":
+            return 200, service.archives.decommission_status()
+    if path == "/api/decommission/advance" and method == "POST":
+        steps = body.get("steps", q.get("steps", 1))
+        if body.get("all") or q.get("all") in ("1", "true", "yes"):
+            steps = 1_000_000
+        try:
+            steps = int(steps)
+        except (TypeError, ValueError):
+            steps = 1
+        view = service.archives.advance(steps=steps)
+        return 200, {"ok": True, "decommission": view, **view}
+
+    # -- raw-frame archives (metadata + JSON base64 upload) ----------------
+    if path == "/api/archives":
+        if method == "POST":
+            status, view = service.archives.upload_json(body)
+            return status, {"ok": True, "archive": view, **view}
+        if method == "GET":
+            items = service.archives.list_archives()
+            return 200, {"archives": items, "items": items, "data": items,
+                         "count": len(items)}
+    m = _route("/api/archives/{aid}", path)
+    if m and method == "GET":
+        view = service.archives.archive_view(m["aid"])
+        return 200, {"archive": view, **view}
+    if m and method == "DELETE":
+        res = service.archives.delete_archive(m["aid"])
+        return 200, {"ok": True, **res}
+    m = _route("/api/shots/{sid}/archive", path)
+    if m and method == "GET":
+        view = service.archives.archive_view(m["sid"])
+        return 200, {"archive": view, **view}
+    if m and method == "POST":
+        status, view = service.archives.upload_json(body, shot_id=m["sid"])
+        return status, {"ok": True, "archive": view, **view}
+
     raise ServiceError(404, "not_found", f"no route for {method} {path}")
 
 
@@ -441,6 +640,27 @@ OPENAPI = {
         "/api/shots/{shot_id}/start": {"post": {"summary": "Start receipt (device mutex)"}},
         "/api/shots/{shot_id}/result": {"post": {"summary": "Result/QC report"}},
         "/api/devices/{device_id}/downtime": {"post": {"summary": "Report downtime"}},
+        "/api/archive-sites": {"post": {"summary": "Register archive site (dir + quota)",
+                                        "requestBody": {"content": {"application/json": {"schema": {
+                                            "type": "object", "required": ["site_id", "quota_bytes"],
+                                            "properties": {
+                                                "site_id": {"type": "string"},
+                                                "quota_bytes": {"type": "integer"},
+                                                "root_dir": {"type": "string"}}}}}}},
+                               "get": {"summary": "List archive sites with usage"}},
+        "/api/archive-sites/{site_id}/decommission": {
+            "post": {"summary": "Start decommissioning the site"},
+            "get": {"summary": "Decommission status"}},
+        "/api/archive-sites/{site_id}/decommission/advance": {
+            "post": {"summary": "Advance decommission by N steps (body: steps/all)"}},
+        "/api/archives": {"post": {"summary": "Archive a raw frame: JSON "
+                                              "{shot_id, sha256, sites, content_base64} or "
+                                              "application/octet-stream with metadata in "
+                                              "query/headers"},
+                          "get": {"summary": "List raw-frame archives"}},
+        "/api/archives/{archive_id}/content": {"get": {"summary": "Download verified raw frame"}},
+        "/api/shots/{shot_id}/archive": {"get": {"summary": "Archive metadata for a shutter"},
+                                         "post": {"summary": "Archive a raw frame for a shutter"}},
     },
 }
 
@@ -500,7 +720,38 @@ class ApiHandler(BaseHTTPRequestHandler):
         assert self.service is not None
         try:
             parts = urlsplit(self.path)
+            path = _norm_path(parts.path)
             query = parse_qs(parts.query, keep_blank_values=True)
+
+            # Streaming raw-frame upload (any non-JSON content type).
+            if method in ("POST", "PUT"):
+                up = match_upload_path(method, path)
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if up is not None and "json" not in ctype:
+                    length = int(self.headers.get("Content-Length") or -1)
+                    if length < 0:
+                        raise ArchiveError(411, "length_required",
+                                           "Content-Length is required")
+                    meta = upload_meta(up, query, self.headers.get)
+                    status, view = self.service.archives.upload_stream(
+                        meta, LimitedReader(self.rfile, length), length)
+                    self._send(status, {"ok": True, "archive": view, **view})
+                    return
+
+            # Streaming raw-frame download (hash-verified before responding).
+            if method == "GET":
+                key = match_download_path(method, path)
+                if key is not None:
+                    res = self.service.archives.open_content(key)
+                    self.send_response(200)
+                    for k, v in res["headers"].items():
+                        self.send_header(k, v)
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    for chunk in res["chunks"]:
+                        self.wfile.write(chunk)
+                    return
+
             body = self._read_body()
             status, payload = handle_request(self.service, method, self.path, query, body)
             self._send(status, payload)

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import model as M
 from . import timeutil as tu
+from .archive import ArchiveService
 from .storage import Store, new_id
 
 EPS = 1e-6
@@ -458,8 +459,10 @@ def optimize_schedule(state: Dict[str, Any], now: float) -> Tuple[List[Dict[str,
 # ---------------------------------------------------------------------------
 
 class ObservatoryService:
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None,
+                 archive_root: Optional[str] = None):
         self.store = Store(db_path)
+        self.archives = ArchiveService(self.store, archive_root)
         self._last_objective: Dict[str, Any] = {}
 
     def close(self) -> None:
@@ -896,7 +899,7 @@ class ObservatoryService:
             }
             created_ad_hoc = True
         sid = shot["shot_id"]
-        if shot["status"] == "cancelled" and not created_ad_hoc:
+        if not created_ad_hoc and shot.get("status") == "cancelled":
             # A result for a superseded commitment still records the actual
             # exposure (device time was consumed) but it carries no commitment
             # attribution beyond the frozen one if any.
@@ -919,7 +922,7 @@ class ObservatoryService:
                            actual_start,actual_end,actual_grid,actual_filter,qc_passed,
                            quality,quality_score,qualified_sec,report_json,reported_at,
                            created_at,updated_at)
-                       VALUES(?,0,?,?,?,?,?,?,'completed',?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES(?,0,?,?,?,?,?,?,'completed',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (sid, shot["device_id"], str(shot["grid_id"]), str(shot["filter"]),
                      actual_start, actual_end, actual_end - actual_start,
                      json.dumps(attr, ensure_ascii=False),
@@ -1048,6 +1051,7 @@ class ObservatoryService:
             "schedule": view["schedule"],
             "active_shots": view["active_shots"],
             "objective": view["objective"],
+            "archive": self.archives.summary(),
         }
 
     def startup_reconcile(self) -> Dict[str, Any]:
