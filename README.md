@@ -15,6 +15,16 @@ v1.1 新增**原片归档 / 取回 / 撤站**服务：每个已有实拍结果�
 重新安置为两份副本，可分步推进、阻塞可诊断、崩溃可续跑。详见
 [原片归档、取回与撤站](#原片归档取回与撤站)。
 
+v1.2 新增**瞬变告警与站点跟进交接**层：观测组按测项编号提交/修订候选发现
+（快门 + 正整数修订号 + 度级赤经赤纬，可用更高修订号撤销），版本冲突与
+迟到低修订一律拒绝；按 30 角秒 / 120 秒连通（传递闭包、正确跨赤经零点）
+且每连通组至少两台不同设备产生不可变告警快照；依据变化产出带
+continue/merge/split 谱系的有序变更，旧告警按编号永久可查、无后继明确结束；
+站点登记固定（可跨零点、端点包含）赤经区间，用游标有序拉取本站完整变更；
+站点可用**独立持久状态的模拟入口**在断网时登记跟进，恢复后同步并由中心
+回放历史给出“继续跟哪一支 / 应停止”，一次中断即永久停止、重新合格须另登。
+详见[瞬变告警与站点跟进交接](#瞬变告警与站点跟进交接v12)。
+
 ## 快速启动
 
 ```bash
@@ -51,9 +61,14 @@ python3 -m observatory --port 8000
 ```bash
 python3 tests/selftest.py          # 起真实子进程 + 临时 SQLite，80 项端到端断言
 python3 tests/objective_check.py   # 排程求解器边界专项（分块/基数/双设备/范围许可，9 项）
-python3 tests/archive_selftest.py  # 原片归档/取回/撤站专项（含崩溃续跑，80 项）
+python3 tests/archive_selftest.py  # 原片归档/取回/撤站专项（含崩溃续跑，81 项）
+python3 tests/transient_selftest.py # 瞬变版本/归组/合并拆分/断线跟进/重启专项（94 项）
 ./examples/archive_demo.sh         # 可复跑的 curl 小样：归档 -> 取回 -> 撤站全流程
+./examples/transient_demo.sh       # 可复跑小样：两告警合并再拆分，断线站点已有跟进的处置
 ```
+
+`make test` 依次运行以上四个自检；`make demo-transient` 运行瞬变小样；
+`make compile` 编译全部模块与测试。
 
 ## 时间与数值约定
 
@@ -415,6 +430,215 @@ curl -s -X POST localhost:8000/api/archive-sites/school-a/decommission/advance \
 - 同一操作的**重试只占用一份**应计存储（预留记录幂等复用）；
 - 进行中的撤站状态持久化，重启后 `advance` 继续；已有归档始终可取回。
 
+## 瞬变告警与站点跟进交接（v1.2）
+
+几所学校的观测组把疑似天体瞬变按**测项编号**报给值班台；两台设备看到同一处
+变化后，值班台把告警按天空区域通知对应站点；站点在断网期间已经开始的跟进，
+在恢复联络后必须得到明确处置。该层与排程、实拍、归档共用同一个 SQLite 库、
+同一把进程锁和同一套 JSON/时间约定，**仍然只依赖 Python 3.11 标准库**。
+原有排程、`/api/shots/{id}/start`、`/api/shots/{id}/result` 与归档入口
+全部保留；夜间质检补报就是走既有的结果补报入口，补报后自动重算瞬变认定。
+
+### 领域语义与关键规则
+
+**测项版本。** 提交体含 `item_id`（测项编号）、正整数 `revision`、
+`shot_id`（一个测项固定对应一张已实拍快门，后续修订不得换快门）、
+`ra`/`dec`（度；赤纬 ∈ [-90,90]，赤经归一到 [0,360)）。
+
+- 同一 `(item_id, revision)` 且规范内容（动作/快门/坐标）相同：返回**原受理
+  结果**（HTTP 200、`idempotent:true`、同一个 `acceptance_id`），不产生新变更；
+- 同号同修订但内容不同：`409 revision_content_conflict`，原记录不变；
+- 迟到的低修订（`revision < 该测项当前最大修订`）：`409 stale_revision`；
+- 修订号必须是正整数（`0`、负数、`1.5`、布尔均 `400 invalid_revision`）；
+- 更高修订带 `"revoke": true`（或 `action:"revoke"` / 中文“撤销”等）即撤销
+  该测项；撤销修订可省略坐标/快门，系统沿用固定快门。
+
+**认定与归组。** 每次提交/撤销/质检补报后重算：每个测项只取**最高修订**；
+该修订为撤销、或其快门当前有效曝光时长 ≤ 0 的测项不参加认定。有效时长取
+快门当前的质检合格秒数 `qualified_sec`（质检不合格为 0；尚无质检结果时取
+实际起止区间/已启动时长），因此一次 `quality:"fail"` 的结果补报会把发现
+排除，而 `quality:"good"` 再补报会让它重新合格。测项时间一律取快门的
+`actual_start`。
+
+两条测项连边当且仅当：天球大圆角距 **≤ 30 角秒**（haversine，RA 差先
+折叠到 [-180°,180°]，`359.999°` 与 `0.001°` 正确相距约 7.2″）且实际开始
+时刻相差 **≤ 120 秒**；连通按并查集取**传递闭包**（允许经第三项桥接）。
+每个连通组包含 **≥ 2 台不同设备**才产生告警（设备取自快门记录）。
+
+**告警快照、变更与谱系。** 每次认定把当前告警集合与上一轮活动告警比对：
+
+- 告警列出当时的测项、修订号与实拍依据（快门、设备、实际开始时刻、
+  合格秒数、质检结论），落为**不可变快照**；
+- 依据指纹（测项/修订/动作/快门/坐标/时刻/有效时长/质检）不变的告警
+  **保持原编号**，重复同步/重复认定不会换号；
+- 依据变化时，受影响的旧告警置 `ended` 并新建告警编号；新旧告警只要有
+  **共同测项**就建立谱系边：一对一为 `continue`，一个旧告警对多个新告警
+  为 `split`，多个旧告警对一个新告警为 `merge`（边带 `shared_item_ids`）；
+- 没有任何后继的旧告警 `end_reason="ended_no_successor"` 明确结束
+  （例如测项被撤销/质检排除后整组只剩单设备）；有后继的为
+  `superseded`。旧告警永远可 `GET /api/transient/alerts/{id}` 按编号
+  查回**当时内容**，响应内嵌 `successors[]/predecessors[]`。
+- 每次产生实际过渡都写一条单调 `change_seq`（`tr_changes`），
+  `GET /api/transient/changes?since=N` 与
+  `GET /api/transient/changes/{seq}` 可审计整次变化。
+
+**站点区间与有序投递。** 站点 `POST /api/transient/sites` 登记一个固定
+赤经区间 `ra_min`/`ra_max`（度，端点都包含）：`ra_min <= ra_max` 为普通
+区间，`ra_min > ra_max` 表示跨零点 `[ra_min,360) ∪ [0,ra_max]`
+（如 `359.99/0.02` 覆盖 `359.995` 与 `0.0183`）；`[0,360]` 为全天。
+区间登记后固定，同站不同区间重登记返回 `409 site_interval_fixed`；同载荷
+重复登记幂等，并回带 `latest_seq` 与**登记时已存在且落入区间的活动告警**。
+
+站点用游标拉取本站 feed：`GET /api/transient/sites/{site_id}/feed?since=N`
+（或 `POST .../sync`，body `{"since":N}`）。中心把每个全局变更**投影**为
+本站视角的一个完整 change 单元：仅当告警快照中至少一个测项的 RA 落入区间，
+该告警的失效（`ended`）/新建（`created`）与相关谱系边才下发；同一次更正中
+影响本站的失效与接续**作为同一条 change 一次性接收**，不会出现“只收到失效
+没收到接续”的半截状态。`latest_seq` 是全局单调序号，站点落盘游标后，
+中心重启、重复同步（返回空）、断线补齐（按序返回漏掉的 change）都不丢不重。
+
+**站点跟进状态机。** 站点根据本地已同步到的现行告警，选一个位于本站覆盖
+区间内的测项登记“实际已开始的跟进”，自行生成 `followup_id`，记录
+`origin_alert_id`、`item_id`、原点修订与本地登记时间。登记是纯本地操作，
+断网也能办理，记录保存在站点自己的 SQLite 中。之后每次 sync 应用变更时：
+
+1. 若当前挂载分支告警在该变更中结束，沿谱系找**包含该测项且新坐标仍在
+   本站区间内**的新告警 → 接续到该分支（`history` 记 `continue`，
+   含 merge/split 关系）；
+2. 只要中间有一次找不到合格后继（分支无后继 / 测项进了别的拆分支 /
+   坐标修订后移出覆盖 / 测项被撤销或质检归零）→ 跟进立即
+   `should_stop` 并记录 `stop_change_seq` 与原因码；
+3. 已停止的跟进**永久冻结**：之后测项重新合格、新告警出现、迟到旧通知或
+   冲突补报都不能使其重新有效；必须在新告警上用新的 `followup_id` 另行
+   登记。
+
+恢复联络后站点 sync 会把所有未上报的本地跟进 POST 到中心
+`/api/transient/followups`（补报）。中心：
+
+- 校验站点存在、origin 告警是不可变快照且确实列出该测项、该测项在原点
+  坐标位于站点区间——即**承认按站点当时所见成立的跟进**（即使 origin 告警
+  此刻早已合并/拆分/结束）；
+- 同 `followup_id` 同内容重复补报返回原记录（`idempotent:true`）；
+  同 id 不同 origin 返回 `409 followup_conflict`，原记录不改；
+- 插入后从 origin 的 `change_seq` 起回放全部漏掉的变更，给出补齐后的
+  `disposition`（`following` + `current_alert_id` 该跟哪一支，或
+  `should_stop` + `stop`）与完整 `history`；
+- 中心在每次认定变更后也会推进所有已知跟进，因此
+  `GET /api/transient/followups/{id}` 随时可查“起因（origin 告警/测项/
+  本地登记时间）、实际登记（上报载荷/时间）、当前处置（状态/当前分支/
+  停止原因/轨迹）”。站点侧 `site_sim.py show/followups` 提供同样视图。
+
+### 中心 HTTP 接口（`/api/transient`）
+
+所有响应仍是既有 JSON 错误形态 `{"error":{"code","message","status",...}}`；
+列表接口同时附带 `items/data` 别名。也接受 `/api/transients/...` 复数别名、
+裸路径 `/transient/...`、`/alerts`、`/followups` 与中文别名
+`/api/瞬变/测项`、`/api/瞬变/告警`、`/api/瞬变站点`、`/api/跟进` 等。
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /api/transient/items` | 提交/修订测项（`item_id,revision,shot_id,ra,dec`，可选 `revoke`） |
+| `GET  /api/transient/items[?item_id=]` | 全部测项的修订史与当前认定资格 |
+| `GET  /api/transient/items/{item_id}` | 单个测项：逐修订、最新资格/排除原因、所在活动告警 |
+| `POST /api/transient/items/{item_id}/revoke` | 用 body 中更高 `revision` 撤销 |
+| `GET  /api/transient/alerts[?status=active\|ended&site_id=&item_id=]` | 告警快照列表（含谱系） |
+| `GET  /api/transient/alerts/{alert_id}` | 当时快照 + `successors/predecessors` |
+| `GET  /api/transient/changes[?since=N&limit=]` | 有序变更流 |
+| `GET  /api/transient/changes/{seq}` | 单次变更的 ended/created/lineage 全文 |
+| `POST /api/transient/sites` | 登记/幂等重登记站点固定 RA 区间 |
+| `GET  /api/transient/sites` | 站点列表 |
+| `GET  /api/transient/sites/{site_id}` | 站点详情（区间、wrap、latest_seq） |
+| `GET  /api/transient/sites/{site_id}/alerts` | 当前落入区间的活动告警 |
+| `GET  /api/transient/sites/{site_id}/feed?since=N` | 本站有序、投影后的完整变更 |
+| `POST /api/transient/sites/{site_id}/sync` | 同上，cursor 放 body `{"since":N}` |
+| `POST /api/transient/followups` | 登记/补报跟进（站点生成 id；幂等/冲突） |
+| `GET  /api/transient/followups[?site_id=&status=&item_id=]` | 跟进列表 |
+| `GET  /api/transient/followups/{followup_id}` | 起因、登记、当前处置与轨迹 |
+| `GET  /api/transient/overview` | 计数与 30″/120s/2 设备匹配参数 |
+
+调用示例（坐标为度；演示小样用的是角秒级布置）：
+
+```bash
+# 两台设备各拍一张合格快门（也可走排程 start + result）
+curl -s -X POST localhost:8000/api/devices -H 'Content-Type: application/json' \
+  -d '{"device_id":"dev-a","filters":["R"]}'
+SH1=$(curl -s -X POST localhost:8000/api/results -H 'Content-Type: application/json' \
+  -d '{"device_id":"dev-a","actual_start":"2026-12-05T20:00:00Z","duration_sec":120,"quality":"good"}' \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['shot']['shot_id'])")
+SH2=$(curl -s -X POST localhost:8000/api/results -H 'Content-Type: application/json' \
+  -d '{"device_id":"dev-b","actual_start":"2026-12-05T20:00:30Z","duration_sec":120,"quality":"good"}' \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['shot']['shot_id'])")
+
+# 跨 RA 零点的一对测项（359.995° 与 0.0017°，角距约 24"，时差 30s）-> 告警
+curl -s -X POST localhost:8000/api/transient/items -H 'Content-Type: application/json' \
+  -d "{\"item_id\":\"TI-1\",\"revision\":1,\"shot_id\":\"$SH1\",\"ra\":359.995,\"dec\":0.0}"
+curl -s -X POST localhost:8000/api/transient/items -H 'Content-Type: application/json' \
+  -d "{\"item_id\":\"TI-2\",\"revision\":1,\"shot_id\":\"$SH2\",\"ra\":0.0016667,\"dec\":0.0}"
+
+# 站点登记跨零点区间；随后用游标同步
+curl -s -X POST localhost:8000/api/transient/sites -H 'Content-Type: application/json' \
+  -d '{"site_id":"site-zero","name":"零点站","ra_min":359.99,"ra_max":0.02}'
+curl -s "localhost:8000/api/transient/sites/site-zero/feed?since=0"
+
+# 夜间质检把桥接快门判废（既有结果入口）-> 自动拆分，change 流可查
+curl -s -X POST localhost:8000/api/shots/$SH5/result -H 'Content-Type: application/json' \
+  -d '{"quality":"fail","duration_sec":120}'
+
+# 站点把断网期间登记的跟进补报中心（也可由 site_sim.py sync 自动完成）
+curl -s -X POST localhost:8000/api/transient/followups -H 'Content-Type: application/json' \
+  -d '{"followup_id":"FU-1","site_id":"site-zero","alert_id":"al_...","item_id":"TI-1"}'
+curl -s localhost:8000/api/transient/followups/FU-1
+```
+
+### 可独立重启的本地站点模拟入口
+
+`examples/site_sim.py` 是站点侧模拟入口（等价于
+`python3 -m observatory.site_cli`）。每个子命令都是**独立进程**，共享
+`--state-dir/site-state.sqlite3`（配置、同步游标、本地告警、本地跟进与
+上报状态），因此杀掉/重启入口不丢状态。所有中心通信都是同步 JSON 调用；
+断线用持久化链路状态模拟（`link offline`，或环境变量 `SITE_LINK=offline`）：
+链路断开时网络调用在本地直接失败，`sync` 报告 `offline:true` 且不动游标，
+而 `follow` 仍可登记并持久化排队。
+
+```bash
+SITE=/tmp/site-zero; CENTER=http://127.0.0.1:8000
+# 首次初始化：向中心登记区间并拉取登记时已有的告警，游标置为 latest_seq
+python3 examples/site_sim.py init --state-dir "$SITE" --center "$CENTER" \
+  --site-id site-zero --ra-min 359.99 --ra-max 0.02 --json
+python3 examples/site_sim.py sync     --state-dir "$SITE" --json   # 在线拉变更+补报跟进
+python3 examples/site_sim.py alerts   --state-dir "$SITE" --all
+python3 examples/site_sim.py link     --state-dir "$SITE" offline   # 模拟断线（持久）
+python3 examples/site_sim.py sync     --state-dir "$SITE" --json   # -> synced:false, offline:true
+python3 examples/site_sim.py follow   --state-dir "$SITE" \
+  --alert al_xxx --item TI-1 --id FU-DEMO-1 --note "断网已开始跟进" --json
+python3 examples/site_sim.py link     --state-dir "$SITE" online
+python3 examples/site_sim.py sync     --state-dir "$SITE" --json   # 补齐+推进+补报
+python3 examples/site_sim.py followups --state-dir "$SITE"         # 本地跟进处置
+python3 examples/site_sim.py show     --state-dir "$SITE" --id FU-DEMO-1 --json
+python3 examples/site_sim.py status   --state-dir "$SITE" --json
+```
+
+`--json`（或 `SITE_CLI_JSON=1`）让所有命令输出单个 JSON 对象，便于脚本/
+测试解析；不带 `--json` 时输出人类可读摘要。冲突/未初始化等错误以非零
+退出码 + stderr JSON 报告（`3` 本地冲突，`4/5` 中心 404/其他远端错误）。
+
+### 可复跑小样与专项自检
+
+```bash
+./examples/transient_demo.sh        # 全新临时目录、自动选端口；约 10 秒
+PORT=8019 ./examples/transient_demo.sh
+python3 tests/transient_selftest.py # 94 项：真实中心子进程 + 站点 CLI 多进程
+make test                           # 四个自检全套
+```
+
+小样用角秒级精确布置五张快门与五个测项，完整演示：A、B 两告警 → 站点在线
+同步 → 断线登记 FU-DEMO-1 → 桥接项把 A/B **合并**为 M（merge 谱系）→
+质检判废桥接快门把 M **拆分**回 C/D（split 谱系）→ 恢复后一次 sync 有序
+补齐 #3/#4，跟进沿 `A→M→C` 自动接续并经中心回放确认 → TI-1 质检归零使
+C 无后继结束、跟进 `should_stop` → 质检恢复产生新告警 C2，旧跟进不复活、
+另登 FU-DEMO-2 跟随 C2 → 重启中心后站点续同步不重复。脚本末尾带关键
+断言，任何一环语义不符都会以非零码失败。
+
 ## 目录结构
 
 ```
@@ -423,7 +647,7 @@ curl -s -X POST localhost:8000/api/archive-sites/school-a/decommission/advance \
 ├── main.py                # 兼容 python main.py
 ├── app.py                 # WSGI application（observatory.wsgi:application）
 ├── run.sh                 # 环境变量驱动的启动脚本
-├── Makefile               # run / test / compile / clean
+├── Makefile               # run / test / compile / clean / demo-archive / demo-transient
 ├── requirements.txt        # 仅标准库，无第三方依赖
 ├── README.md
 ├── observatory/
@@ -432,17 +656,23 @@ curl -s -X POST localhost:8000/api/archive-sites/school-a/decommission/advance \
 │   ├── server.py          # ThreadingHTTPServer 启动与参数
 │   ├── api.py             # 路由、JSON 适配、别名、流式上传/下载、OpenAPI、HTTP Handler
 │   ├── wsgi.py            # WSGI 适配器（含流式归档接口）
-│   ├── engine.py          # 业务服务 + 字典序排程求解器 + 事务操作
+│   ├── engine.py          # 业务服务 + 字典序排程求解器 + 事务操作（结果补报后联动瞬变认定）
 │   ├── archive.py         # 原片归档/取回/撤站：站点额度、去重、全局安置规划、崩溃恢复
+│   ├── transient.py       # 瞬变测项版本、30″/120s 归组、告警快照/变更/谱系、站点 feed、跟进回放
+│   ├── site_agent.py      # 本地站点模拟器：独立 SQLite 持久状态、同步 HTTP、断线开关、跟进状态机
+│   ├── site_cli.py        # 站点模拟入口（python -m observatory.site_cli）
 │   ├── model.py           # 输入归一化/别名/质检折算/输出序列化
 │   ├── storage.py         # SQLite schema、Store、事务
 │   └── timeutil.py        # 时间解析与区间集合运算
 ├── examples/
-│   └── archive_demo.sh    # 可复跑 curl 小样（归档 -> 取回 -> 撤站）
+│   ├── archive_demo.sh    # 可复跑 curl 小样（归档 -> 取回 -> 撤站）
+│   ├── transient_demo.sh # 可复跑小样（合并/拆分下断线站点跟进处置，含中心重启）
+│   └── site_sim.py        # 本地站点模拟 CLI 薄封装（examples/site_sim.py ...）
 └── tests/
     ├── selftest.py          # 80 项端到端规则断言（自起服务+临时库+重启）
-    ├── objective_check.py   # 排程优化器边界专项
-    └── archive_selftest.py  # 80 项原片归档/取回/撤站断言（含崩溃续跑）
+    ├── objective_check.py  # 排程优化器边界专项（9 项）
+    ├── archive_selftest.py # 原片归档/取回/撤站断言（含崩溃续跑，81 项）
+    └── transient_selftest.py # 瞬变/站点/跟进 94 项断言（中心子进程 + 站点 CLI 多进程 + 重启）
 ```
 
 ## 实现说明
@@ -457,3 +687,10 @@ curl -s -X POST localhost:8000/api/archive-sites/school-a/decommission/advance \
 - 原片存储按 `(站点, 内容摘要)` 建物理对象、按 `(归档, 站点)` 建逻辑副本；
   额度在「预留副本」事务内检查并记账，归档上传与撤站搬迁共享同一本账；
   撤站安置用「最受约束优先 + 前向检查」的回溯搜索求整体可行解。
+- 瞬变层的测项/告警/变更/谱系/站点/跟进全部落在同一 SQLite 库的
+  `tr_*` 表中，写路径经 `BEGIN IMMEDIATE` 与进程锁串行化；归组用
+  并查集 + haversine（RA 差折叠跨零），告警身份由「依据指纹」决定，
+  谱系按共同测项在单次变更图上分类 continue/merge/split；站点 feed 是
+  全局变更的区间投影，跟进处置用「从 origin 快照回放变更」实现，
+  一次断链即冻结；站点侧另有独立 SQLite 状态机，sync 与补报均为
+  幂等游标驱动，中心/站点重启后行为连续。

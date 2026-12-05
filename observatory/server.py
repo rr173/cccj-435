@@ -56,7 +56,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                                   reconcile=args.replan_on_start,
                                   archive_root=args.archive_root)
     actual_port = httpd.server_address[1]
-    print(f"observatory backend v1.1.0 listening on http://{args.host}:{actual_port}",
+    print(f"observatory backend v1.2.0 listening on http://{args.host}:{actual_port}",
           flush=True)
     print(f"database: {service.store.db_path}", flush=True)
     print(f"archive root: {service.archives.base_dir}", flush=True)

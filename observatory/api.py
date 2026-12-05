@@ -18,8 +18,9 @@ from . import timeutil as tu
 from .archive import ArchiveError
 from .engine import ObservatoryService, ServiceError
 from .model import grant_dict, group_dict, shot_dict
+from .transient import TransientError
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 ENDPOINT_CATALOG = [
     ("GET", "/health", "liveness/readiness probe"),
@@ -73,6 +74,24 @@ ENDPOINT_CATALOG = [
     ("GET", "/api/shots/{shot_id}/archive", "archive metadata for a shutter"),
     ("POST", "/api/shots/{shot_id}/archive", "archive a raw frame for a shutter (JSON base64)"),
     ("GET", "/api/shots/{shot_id}/archive/content", "download the raw frame by shutter"),
+    ("POST", "/api/transient/items", "submit/revise a transient candidate item (item_id+rev+shot+RA/Dec)"),
+    ("GET", "/api/transient/items", "list candidate items with revision history and eligibility"),
+    ("GET", "/api/transient/items/{item_id}", "one item: revisions, latest eligibility, current alerts"),
+    ("POST", "/api/transient/items/{item_id}/revoke", "revoke an item with a higher revision"),
+    ("GET", "/api/transient/alerts", "list alert incarnations (filters: status, site_id, item_id)"),
+    ("GET", "/api/transient/alerts/{alert_id}", "immutable alert snapshot, lineage successors/predecessors"),
+    ("GET", "/api/transient/changes", "ordered recognition changes (since cursor)"),
+    ("GET", "/api/transient/changes/{seq}", "one change: ended/created alerts and lineage"),
+    ("POST", "/api/transient/sites", "register a station with a fixed inclusive RA interval"),
+    ("GET", "/api/transient/sites", "list transient follow-up stations"),
+    ("GET", "/api/transient/sites/{site_id}", "station detail"),
+    ("GET", "/api/transient/sites/{site_id}/alerts", "current alerts covering the station interval"),
+    ("GET", "/api/transient/sites/{site_id}/feed", "ordered site-scoped change feed (since cursor)"),
+    ("POST", "/api/transient/sites/{site_id}/sync", "same feed via POST body {since}"),
+    ("POST", "/api/transient/followups", "register/补报 a station follow-up (offline-safe, idempotent)"),
+    ("GET", "/api/transient/followups", "list follow-ups (filters: site_id, status, item_id)"),
+    ("GET", "/api/transient/followups/{followup_id}", "follow-up origin, registration and current disposition"),
+    ("GET", "/api/transient/overview", "transient subsystem counts and match parameters"),
 ]
 
 
@@ -89,10 +108,11 @@ def json_response(status: int, payload: Any) -> Tuple[int, bytes, Dict[str, str]
 
 
 def error_response(exc: Exception) -> Tuple[int, bytes, Dict[str, str]]:
-    if isinstance(exc, (ServiceError, ArchiveError)):
+    if isinstance(exc, (ServiceError, ArchiveError, TransientError)):
         err = {"code": exc.code, "message": exc.message, "status": exc.status}
-        if isinstance(exc, ArchiveError) and exc.details:
-            err["details"] = exc.details
+        details = getattr(exc, "details", None)
+        if details:
+            err["details"] = details
         payload = {"error": err}
         return json_response(exc.status, payload)
     if isinstance(exc, (ValueError, TypeError, KeyError, json.JSONDecodeError)):
@@ -217,6 +237,23 @@ def _norm_path(path: str) -> str:
         "/原片": "/api/archives", "/归档": "/api/archives",
         "/存储站": "/api/archive-sites", "/站点": "/api/archive-sites",
         "/撤站": "/api/decommission",
+        # Slash forms of the transient Chinese aliases must be listed BEFORE
+        # the generic "/瞬变" prefix so "/瞬变/测项" resolves to /items.
+        "/瞬变/测项": "/api/transient/items",
+        "/瞬变/候选": "/api/transient/items",
+        "/瞬变/告警": "/api/transient/alerts",
+        "/瞬变/变更": "/api/transient/changes",
+        "/瞬变/站点": "/api/transient/sites",
+        "/瞬变/跟进": "/api/transient/followups",
+        "/瞬变": "/api/transient",
+        "/瞬变测项": "/api/transient/items",
+        "/瞬变候选": "/api/transient/items",
+        "/瞬变告警": "/api/transient/alerts",
+        "/瞬变变更": "/api/transient/changes",
+        "/瞬变站点": "/api/transient/sites",
+        "/告警": "/api/transient/alerts",
+        "/跟进": "/api/transient/followups",
+        "/跟进交接": "/api/transient/followups",
     }
     cn_candidates = [p]
     if p.startswith("/api/"):
@@ -242,10 +279,12 @@ def _norm_path(path: str) -> str:
             "/start-receipts": "/api/start-receipts",
             "/archives": "/api/archives", "/sites": "/api/archive-sites",
             "/archive-sites": "/api/archive-sites", "/decommission": "/api/decommission",
+            "/transient": "/api/transient", "/transients": "/api/transient",
+            "/alerts": "/api/transient/alerts", "/followups": "/api/transient/followups",
         }
         if p in bare:
             p = bare[p]
-        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts|archives|sites|archive-sites|decommission)(/|$)", p):
+        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts|archives|sites|archive-sites|decommission|transient|transients|alerts|followups)(/|$)", p):
             head, _, rest = p.strip("/").partition("/")
             mapping = {"plans": "/api/plans", "groups": "/api/groups",
                        "devices": "/api/devices", "schedule": "/api/schedule",
@@ -255,7 +294,10 @@ def _norm_path(path: str) -> str:
                        "start-receipts": "/api/start-receipts",
                        "archives": "/api/archives", "sites": "/api/archive-sites",
                        "archive-sites": "/api/archive-sites",
-                       "decommission": "/api/decommission"}
+                       "decommission": "/api/decommission",
+                       "transient": "/api/transient", "transients": "/api/transient",
+                       "alerts": "/api/transient/alerts",
+                       "followups": "/api/transient/followups"}
             p = mapping[head] + ("/" + rest if rest else "")
     return p
 
@@ -590,6 +632,107 @@ def handle_request(service: ObservatoryService, method: str, raw_path: str,
         status, view = service.archives.upload_json(body, shot_id=m["sid"])
         return status, {"ok": True, "archive": view, **view}
 
+    # -- transient alerts + station follow-up handoff ---------------------
+    T = service.transients
+    if path in ("/api/transient/items", "/api/transients/items",
+                "/api/transient/reports", "/api/transient/candidates",
+                "/api/transient/candidate-items"):
+        if method == "POST":
+            res = T.submit_item(body, now=now_override)
+            return (201 if res.get("created") else 200), {"ok": True, **res}
+        if method == "GET":
+            return 200, T.list_items(item_id=q.get("item_id") or q.get("item"))
+    m = _route("/api/transient/items/{iid}/revoke", path)
+    if m and method == "POST":
+        rb = dict(body)
+        rb.setdefault("item_id", m["iid"])
+        rb["revoke"] = True
+        res = T.submit_item(rb, now=now_override)
+        return (201 if res.get("created") else 200), {"ok": True, **res}
+    m = _route("/api/transient/items/{iid}", path)
+    if m and method == "GET":
+        iv = T.item_view(m["iid"])
+        return 200, {"ok": True, "item": iv, **iv}
+
+    if path in ("/api/transient/alerts", "/api/transients/alerts"):
+        if method == "GET":
+            alerts = T.list_alerts(status=q.get("status") or q.get("state"),
+                                   site_id=q.get("site_id") or q.get("site"),
+                                   item_id=q.get("item_id") or q.get("item"))
+            return 200, {"alerts": alerts, "items": alerts, "data": alerts,
+                         "count": len(alerts)}
+    m = _route("/api/transient/alerts/{aid}", path)
+    if m and method == "GET":
+        av = T.get_alert(m["aid"])
+        return 200, {"ok": True, "alert": av, **av}
+
+    if path in ("/api/transient/changes", "/api/transients/changes") and method == "GET":
+        since = qint("since", 0) or 0
+        changes = T.list_changes(since=since, limit=qint("limit", 200) or 200)
+        return 200, {"changes": changes, "items": changes, "count": len(changes),
+                     "latest_seq": T.latest_seq()}
+    m = _route("/api/transient/changes/{seq}", path)
+    if m and method == "GET":
+        try:
+            seq = int(m["seq"])
+        except (TypeError, ValueError):
+            raise ServiceError(400, "invalid_seq", f"change seq must be an integer: {m['seq']}")
+        cv = T.change_view(seq)
+        return 200, {"ok": True, "change": cv, **cv}
+
+    if path in ("/api/transient/sites", "/api/transients/sites",
+                "/api/transient/stations"):
+        if method == "POST":
+            reg = T.register_site(body)
+            return (201 if reg.get("created") else 200), {"ok": True, **reg}
+        if method == "GET":
+            sites = T.list_sites()
+            return 200, {"sites": sites, "items": sites, "data": sites,
+                         "count": len(sites)}
+    m = _route("/api/transient/sites/{sid}/feed", path)
+    if m and method == "GET":
+        feed = T.site_feed(m["sid"], since=qint("since", 0) or 0,
+                           limit=qint("limit", 2000) or 2000)
+        return 200, {"ok": True, **feed}
+    m = _route("/api/transient/sites/{sid}/sync", path)
+    if m and method == "POST":
+        raw_since = body.get("since", q.get("since", 0))
+        try:
+            since = int(raw_since or 0)
+        except (TypeError, ValueError):
+            raise ServiceError(400, "invalid_since", "since must be an integer seq")
+        feed = T.site_feed(m["sid"], since=since)
+        return 200, {"ok": True, **feed}
+    m = _route("/api/transient/sites/{sid}/alerts", path)
+    if m and method == "GET":
+        alerts = T.site_alerts(m["sid"])
+        return 200, {"ok": True, "alerts": alerts, "items": alerts,
+                     "count": len(alerts)}
+    m = _route("/api/transient/sites/{sid}", path)
+    if m and method == "GET":
+        sv = T.get_site(m["sid"])
+        return 200, {"ok": True, "site": sv, **sv}
+
+    if path in ("/api/transient/followups", "/api/transients/followups",
+                "/api/transient/follow-ups", "/api/transient/handoffs"):
+        if method == "POST":
+            res = T.report_followup(body, now=now_override)
+            return (201 if res.get("created") else 200), {"ok": True, **res}
+        if method == "GET":
+            fus = T.list_followups(site_id=q.get("site_id") or q.get("site"),
+                                   status=q.get("status") or q.get("state"),
+                                   item_id=q.get("item_id") or q.get("item"))
+            return 200, {"followups": fus, "items": fus, "data": fus,
+                         "count": len(fus)}
+    m = _route("/api/transient/followups/{fid}", path)
+    if m and method == "GET":
+        fv = T.get_followup(m["fid"])
+        return 200, {"ok": True, "followup": fv, **fv}
+
+    if path in ("/api/transient/overview", "/api/transients/overview",
+                "/api/transient/status") and method == "GET":
+        return 200, T.overview()
+
     raise ServiceError(404, "not_found", f"no route for {method} {path}")
 
 
@@ -661,6 +804,41 @@ OPENAPI = {
         "/api/archives/{archive_id}/content": {"get": {"summary": "Download verified raw frame"}},
         "/api/shots/{shot_id}/archive": {"get": {"summary": "Archive metadata for a shutter"},
                                          "post": {"summary": "Archive a raw frame for a shutter"}},
+        "/api/transient/items": {
+            "post": {"summary": "Submit/revise a transient candidate (item_id, positive revision, "
+                                "shot_id, ra/dec degrees; revoke=true withdraws)",
+                     "requestBody": {"content": {"application/json": {"schema": {
+                         "type": "object",
+                         "required": ["item_id", "revision", "shot_id", "ra", "dec"],
+                         "properties": {
+                             "item_id": {"type": "string"}, "revision": {"type": "integer", "minimum": 1},
+                             "shot_id": {"type": "string"}, "ra": {"type": "number", "description": "RA in degrees"},
+                             "dec": {"type": "number", "minimum": -90, "maximum": 90},
+                             "revoke": {"type": "boolean"}}}}}}},
+            "get": {"summary": "List candidate items with revision history and eligibility"}},
+        "/api/transient/alerts": {"get": {"summary": "List immutable alert incarnations "
+                                                      "(filters status/site_id/item_id)"}},
+        "/api/transient/alerts/{alert_id}": {"get": {"summary": "Alert snapshot at issue with "
+                                                                 "lineage successors/predecessors"}},
+        "/api/transient/changes": {"get": {"summary": "Ordered recognition changes (?since=seq)"}},
+        "/api/transient/changes/{seq}": {"get": {"summary": "One change with ended/created alerts "
+                                                            "and merge/split lineage"}},
+        "/api/transient/sites": {
+            "post": {"summary": "Register a station with a fixed inclusive RA interval (wrap-aware)",
+                     "requestBody": {"content": {"application/json": {"schema": {
+                         "type": "object", "required": ["site_id", "ra_min", "ra_max"],
+                         "properties": {"site_id": {"type": "string"}, "name": {"type": "string"},
+                                        "ra_min": {"type": "number"}, "ra_max": {"type": "number"}}}}}}},
+            "get": {"summary": "List transient stations"}},
+        "/api/transient/sites/{site_id}/feed": {"get": {"summary": "Ordered site-scoped change feed "
+                                                                    "(?since=cursor)"}},
+        "/api/transient/followups": {
+            "post": {"summary": "Register/补报 a station follow-up (station-generated id; "
+                                "idempotent; conflict 409)"},
+            "get": {"summary": "List follow-ups (filters site_id/status/item_id)"}},
+        "/api/transient/followups/{followup_id}": {"get": {"summary": "Follow-up origin, local "
+                                                                        "registration and current disposition"}},
+        "/api/transient/overview": {"get": {"summary": "Transient subsystem counts and match rules"}},
     },
 }
 

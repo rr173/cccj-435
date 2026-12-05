@@ -26,6 +26,7 @@ from . import model as M
 from . import timeutil as tu
 from .archive import ArchiveService
 from .storage import Store, new_id
+from .transient import TransientService
 
 EPS = 1e-6
 FAR = tu.FAR_FUTURE
@@ -463,6 +464,10 @@ class ObservatoryService:
                  archive_root: Optional[str] = None):
         self.store = Store(db_path)
         self.archives = ArchiveService(self.store, archive_root)
+        # Transient candidate/alert/follow-up layer shares the same SQLite
+        # database and the same process lock; QC result补报 flows through
+        # report_result and then re-runs transient recognition.
+        self.transients = TransientService(self.store)
         self._last_objective: Dict[str, Any] = {}
 
     def close(self) -> None:
@@ -983,6 +988,12 @@ class ObservatoryService:
             })
 
         view = self.replan(now=now)
+        # Night QC supplements arrive through this same result entry and
+        # rewrite the shot's current qualified duration; re-run transient
+        # recognition so an exclusion, merge or split is emitted as a new
+        # ordered alert change.
+        transient_change = self.transients.reevaluate(
+            reason="qc_result", ref=sid, now=now)
         updated = self.store.get_shot(sid)
         affected = []
         for a in attr:
@@ -997,6 +1008,7 @@ class ObservatoryService:
             "schedule": view["schedule"],
             "objective": view["objective"],
             "view": view,
+            "transient_change": transient_change,
         }
 
     # -- views ------------------------------------------------------------
