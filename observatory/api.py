@@ -16,11 +16,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import timeutil as tu
 from .archive import ArchiveError
+from .calibration import CalibrationError
 from .engine import ObservatoryService, ServiceError
 from .model import grant_dict, group_dict, shot_dict
 from .transient import TransientError
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 ENDPOINT_CATALOG = [
     ("GET", "/health", "liveness/readiness probe"),
@@ -71,6 +72,7 @@ ENDPOINT_CATALOG = [
     ("GET", "/api/archives/{archive_id}", "archive metadata (archive_id or shot_id)"),
     ("DELETE", "/api/archives/{archive_id}", "abort an incomplete (storing) archive"),
     ("GET", "/api/archives/{archive_id}/content", "download the verified raw frame bytes"),
+    ("POST", "/api/archives/{archive_id}/heal/{site_id}", "restore a verified copy on a damaged site"),
     ("GET", "/api/shots/{shot_id}/archive", "archive metadata for a shutter"),
     ("POST", "/api/shots/{shot_id}/archive", "archive a raw frame for a shutter (JSON base64)"),
     ("GET", "/api/shots/{shot_id}/archive/content", "download the raw frame by shutter"),
@@ -92,6 +94,29 @@ ENDPOINT_CATALOG = [
     ("GET", "/api/transient/followups", "list follow-ups (filters: site_id, status, item_id)"),
     ("GET", "/api/transient/followups/{followup_id}", "follow-up origin, registration and current disposition"),
     ("GET", "/api/transient/overview", "transient subsystem counts and match parameters"),
+    ("POST", "/api/calibration/frames", "register a revisioned calibration frame (completed+verified shutter)"),
+    ("GET", "/api/calibration/frames", "list calibration frames with revision history"),
+    ("GET", "/api/calibration/frames/{cal_frame_id}", "calibration frame detail and revisions"),
+    ("POST", "/api/calibration/frames/{cal_frame_id}/revoke", "idempotently revoke a calibration frame/revision"),
+    ("POST", "/api/calibration/recipes", "register a versioned processing recipe (new params = new revision)"),
+    ("GET", "/api/calibration/recipes", "list recipes with revision history"),
+    ("GET", "/api/calibration/recipes/{recipe_id}", "recipe detail and revisions"),
+    ("POST", "/api/calibration/recipes/{recipe_id}/revoke", "idempotently revoke a recipe revision"),
+    ("POST", "/api/calibration/requests", "submit/freeze a reproducible data-product request (idempotent)"),
+    ("GET", "/api/calibration/requests", "list product requests (filter: status)"),
+    ("GET", "/api/calibration/requests/{request_id}", "request status, frozen provenance, attempts and products"),
+    ("POST", "/api/calibration/requests/{request_id}/cancel", "admin-cancel a not-started request"),
+    ("POST", "/api/calibration/requests/{request_id}/retry", "re-queue a failed request (frozen provenance unchanged)"),
+    ("POST", "/api/calibration/requests/{request_id}/fail", "worker: report a retryable processing failure"),
+    ("POST", "/api/calibration/requests/{request_id}/product", "worker: stream a finished product (hash-verified commit)"),
+    ("GET", "/api/calibration/requests/{request_id}/product/content", "download the latest product for a request"),
+    ("POST", "/api/calibration/worker/claim", "worker: atomically claim one queued request"),
+    ("POST", "/api/calibration/worker/heartbeat", "worker: extend a processing lease"),
+    ("GET", "/api/calibration/products", "list all committed product versions"),
+    ("GET", "/api/calibration/products/{product_id}", "one product version with full provenance manifest"),
+    ("GET", "/api/calibration/products/{product_id}/content", "download verified product bytes"),
+    ("GET", "/api/calibration/diff", "explain the difference between two products (?a=&b=)"),
+    ("GET", "/api/calibration/overview", "calibration/product subsystem counts"),
 ]
 
 
@@ -108,7 +133,8 @@ def json_response(status: int, payload: Any) -> Tuple[int, bytes, Dict[str, str]
 
 
 def error_response(exc: Exception) -> Tuple[int, bytes, Dict[str, str]]:
-    if isinstance(exc, (ServiceError, ArchiveError, TransientError)):
+    if isinstance(exc, (ServiceError, ArchiveError, TransientError,
+                        CalibrationError)):
         err = {"code": exc.code, "message": exc.message, "status": exc.status}
         details = getattr(exc, "details", None)
         if details:
@@ -174,6 +200,29 @@ def match_download_path(method: str, path: str) -> Optional[str]:
     if m:
         return m.group("key")
     m = re.match(r"^/api/shots/(?P<key>[^/]+)/archive/content/?$", path)
+    if m:
+        return m.group("key")
+    return None
+
+
+def match_product_upload_path(method: str, path: str) -> Optional[Dict[str, Any]]:
+    """Match a worker product upload route; returns the request id path param."""
+    if method not in ("POST", "PUT"):
+        return None
+    m = re.match(r"^/api/calibration/requests/(?P<rid>[^/]+)/product/?$", path)
+    if m:
+        return {"request_id": m.group("rid")}
+    return None
+
+
+def match_product_download_path(method: str, path: str) -> Optional[str]:
+    """Match a data-product download route; returns the product/request key."""
+    if method != "GET":
+        return None
+    m = re.match(r"^/api/calibration/products/(?P<key>[^/]+)/content/?$", path)
+    if m:
+        return m.group("key")
+    m = re.match(r"^/api/calibration/requests/(?P<key>[^/]+)/product/content/?$", path)
     if m:
         return m.group("key")
     return None
@@ -254,6 +303,18 @@ def _norm_path(path: str) -> str:
         "/告警": "/api/transient/alerts",
         "/跟进": "/api/transient/followups",
         "/跟进交接": "/api/transient/followups",
+        # Calibration data-product aliases (v1.3).
+        "/校准/帧": "/api/calibration/frames",
+        "/校准/配方": "/api/calibration/recipes",
+        "/校准/请求": "/api/calibration/requests",
+        "/校准/产品": "/api/calibration/products",
+        "/校准/概览": "/api/calibration/overview",
+        "/校准帧": "/api/calibration/frames",
+        "/校准配方": "/api/calibration/recipes",
+        "/配方": "/api/calibration/recipes",
+        "/产品请求": "/api/calibration/requests",
+        "/数据产品": "/api/calibration/products",
+        "/校准": "/api/calibration",
     }
     cn_candidates = [p]
     if p.startswith("/api/"):
@@ -281,10 +342,15 @@ def _norm_path(path: str) -> str:
             "/archive-sites": "/api/archive-sites", "/decommission": "/api/decommission",
             "/transient": "/api/transient", "/transients": "/api/transient",
             "/alerts": "/api/transient/alerts", "/followups": "/api/transient/followups",
+            "/calibration": "/api/calibration",
+            "/cal-frames": "/api/calibration/frames",
+            "/recipes": "/api/calibration/recipes",
+            "/product-requests": "/api/calibration/requests",
+            "/products": "/api/calibration/products",
         }
         if p in bare:
             p = bare[p]
-        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts|archives|sites|archive-sites|decommission|transient|transients|alerts|followups)(/|$)", p):
+        elif re.match(r"^/(plans|groups|devices|schedule|progress|state|shots|grants|share-grants|results|start-receipts|archives|sites|archive-sites|decommission|transient|transients|alerts|followups|calibration|cal-frames|recipes|product-requests|products)(/|$)", p):
             head, _, rest = p.strip("/").partition("/")
             mapping = {"plans": "/api/plans", "groups": "/api/groups",
                        "devices": "/api/devices", "schedule": "/api/schedule",
@@ -297,7 +363,12 @@ def _norm_path(path: str) -> str:
                        "decommission": "/api/decommission",
                        "transient": "/api/transient", "transients": "/api/transient",
                        "alerts": "/api/transient/alerts",
-                       "followups": "/api/transient/followups"}
+                       "followups": "/api/transient/followups",
+                       "calibration": "/api/calibration",
+                       "cal-frames": "/api/calibration/frames",
+                       "recipes": "/api/calibration/recipes",
+                       "product-requests": "/api/calibration/requests",
+                       "products": "/api/calibration/products"}
             p = mapping[head] + ("/" + rest if rest else "")
     return p
 
@@ -624,6 +695,16 @@ def handle_request(service: ObservatoryService, method: str, raw_path: str,
     if m and method == "DELETE":
         res = service.archives.delete_archive(m["aid"])
         return 200, {"ok": True, **res}
+    m = _route("/api/archives/{aid}/heal/{sid}", path)
+    if m and method == "POST":
+        b64 = body.get("content_base64") or body.get("data_base64")
+        if not b64:
+            raise ServiceError(400, "content_base64_required",
+                               "heal requires content_base64 matching the digest")
+        import base64 as _b64
+        data = _b64.b64decode(b64)
+        view = service.archives.heal_copy(m["aid"], m["sid"], data)
+        return 200, {"ok": True, "archive": view, **view}
     m = _route("/api/shots/{sid}/archive", path)
     if m and method == "GET":
         view = service.archives.archive_view(m["sid"])
@@ -733,6 +814,128 @@ def handle_request(service: ObservatoryService, method: str, raw_path: str,
                 "/api/transient/status") and method == "GET":
         return 200, T.overview()
 
+    # -- reproducible calibrated data products (v1.3) --------------------
+    C = service.calibration
+    if path in ("/api/calibration/frames", "/api/calibration/cal-frames",
+                "/api/calibrations/frames"):
+        if method == "POST":
+            res = C.register_calibration_frame(body, now=now_override)
+            return (201 if res.get("created") else 200), {"ok": True, **res}
+        if method == "GET":
+            frames = C.list_cal_frames()
+            return 200, {"calibration_frames": frames, "items": frames,
+                         "data": frames, "count": len(frames)}
+    m = _route("/api/calibration/frames/{cid}/revoke", path)
+    if m and method == "POST":
+        res = C.revoke_calibration_frame(m["cid"], body, now=now_override)
+        return (201 if res.get("created") else 200), {"ok": True, **res}
+    m = _route("/api/calibration/frames/{cid}", path)
+    if m and method == "GET":
+        view = C.cal_frame_view(m["cid"],
+                                revision=qint("revision") or None)
+        return 200, {"ok": True, "calibration_frame": view, **view}
+
+    if path in ("/api/calibration/recipes", "/api/calibrations/recipes"):
+        if method == "POST":
+            res = C.register_recipe(body, now=now_override)
+            return (201 if res.get("created") else 200), {"ok": True, **res}
+        if method == "GET":
+            recipes = C.list_recipes()
+            return 200, {"recipes": recipes, "items": recipes,
+                         "data": recipes, "count": len(recipes)}
+    m = _route("/api/calibration/recipes/{rid}/revoke", path)
+    if m and method == "POST":
+        res = C.revoke_recipe(m["rid"], body, now=now_override)
+        return (201 if res.get("created") else 200), {"ok": True, **res}
+    m = _route("/api/calibration/recipes/{rid}", path)
+    if m and method == "GET":
+        view = C.recipe_view(m["rid"], revision=qint("revision") or None)
+        return 200, {"ok": True, "recipe": view, **view}
+
+    # Worker-facing claim / heartbeat (must precede generic /requests/{id}).
+    if path in ("/api/calibration/worker/claim",
+                "/api/calibration/worker/claim-next") and method == "POST":
+        worker_id = str(body.get("worker_id")
+                        or q.get("worker_id") or "anonymous-worker")
+        req = C.claim_next_request(worker_id, now=now_override)
+        if req is None:
+            return 200, {"ok": True, "request": None, "queue_empty": True}
+        return 200, {"ok": True, "request": req}
+    if path == "/api/calibration/worker/heartbeat" and method == "POST":
+        rid = body.get("request_id") or q.get("request_id")
+        wid = str(body.get("worker_id") or q.get("worker_id") or "")
+        return 200, {"ok": True, **C.heartbeat(str(rid), wid)}
+
+    if path in ("/api/calibration/requests", "/api/calibration/product-requests"):
+        if method == "POST":
+            res = C.submit_request(body, now=now_override)
+            return (201 if res.get("created") else 200), {"ok": True, **res}
+        if method == "GET":
+            reqs = C.list_requests(status=q.get("status") or q.get("state"))
+            return 200, {"requests": reqs, "items": reqs, "data": reqs,
+                         "count": len(reqs)}
+    m = _route("/api/calibration/requests/{rid}/cancel", path)
+    if m and method == "POST":
+        res = C.cancel_request(m["rid"], body)
+        return (201 if res.get("created") else 200), {"ok": True, **res}
+    m = _route("/api/calibration/requests/{rid}/retry", path)
+    if m and method == "POST":
+        view = C.retry_request(m["rid"])
+        return 200, {"ok": True, "request": view, **view}
+    m = _route("/api/calibration/requests/{rid}/fail", path)
+    if m and method == "POST":
+        wid = str(body.get("worker_id") or q.get("worker_id") or "anonymous-worker")
+        code = str(body.get("error_code") or body.get("code") or "processing_failed")
+        msg = str(body.get("message") or body.get("error") or code)
+        return 200, {"ok": True,
+                     "request": C.fail_request(m["rid"], wid, code, msg)}
+    m = _route("/api/calibration/requests/{rid}/product/content", path)
+    if m and method == "GET":
+        # Byte streaming is intercepted by match_product_download_path in the
+        # HTTP/WSGI layer; a direct handle_request caller gets metadata only.
+        view = C.request_view(m["rid"])
+        return 200, {"ok": True, "request": view,
+                     "latest_product": view.get("latest_product"),
+                     "note": "use the streaming content endpoint over HTTP"}
+    m = _route("/api/calibration/requests/{rid}/product", path)
+    if m and method == "GET":
+        view = C.request_view(m["rid"])
+        return 200, {"ok": True, "request": view, **view}
+    m = _route("/api/calibration/requests/{rid}", path)
+    if m and method == "GET":
+        view = C.request_view(m["rid"])
+        return 200, {"ok": True, "request": view, **view}
+
+    if path in ("/api/calibration/products", "/api/calibration/product-versions"):
+        if method == "GET":
+            products = C.list_products(request_id=q.get("request_id") or q.get("request"))
+            return 200, {"products": products, "items": products,
+                         "data": products, "count": len(products)}
+    if path in ("/api/calibration/diff", "/api/calibration/products/diff") \
+            and method == "GET":
+        a = q.get("a") or q.get("product_a")
+        b = q.get("b") or q.get("product_b")
+        if not a or not b:
+            raise ServiceError(400, "diff_params_required",
+                               "diff requires ?a=<product_id>&b=<product_id>")
+        return 200, {"ok": True, "diff": C.diff_products(str(a), str(b))}
+    m = _route("/api/calibration/products/{pid}/content", path)
+    if m and method == "GET":
+        # Byte streaming is handled by match_product_download_path; this branch
+        # only serves direct (non-HTTP) callers and still verifies the digest.
+        res = C.open_product_content(m["pid"])
+        return 200, {"ok": True, "product": res["product"],
+                     "verified": True,
+                     "note": "use the streaming content endpoint over HTTP"}
+    m = _route("/api/calibration/products/{pid}", path)
+    if m and method == "GET":
+        view = C.get_product(m["pid"])
+        return 200, {"ok": True, "product": view, **view}
+
+    if path in ("/api/calibration/overview", "/api/calibrations/overview",
+                "/api/calibration/status") and method == "GET":
+        return 200, C.overview()
+
     raise ServiceError(404, "not_found", f"no route for {method} {path}")
 
 
@@ -839,6 +1042,33 @@ OPENAPI = {
         "/api/transient/followups/{followup_id}": {"get": {"summary": "Follow-up origin, local "
                                                                         "registration and current disposition"}},
         "/api/transient/overview": {"get": {"summary": "Transient subsystem counts and match rules"}},
+        "/api/calibration/frames": {
+            "post": {"summary": "Register a revisioned calibration frame "
+                                "(completed + verifiably archived shutter, type/filter/device/window)"},
+            "get": {"summary": "List calibration frames with revision history"}},
+        "/api/calibration/frames/{cal_frame_id}": {"get": {"summary": "Calibration frame detail and revisions"}},
+        "/api/calibration/frames/{cal_frame_id}/revoke": {"post": {"summary": "Idempotent revocation (new requests only)"}},
+        "/api/calibration/recipes": {
+            "post": {"summary": "Register a versioned recipe (new kind/params fingerprint = new revision)"},
+            "get": {"summary": "List recipes with revision history"}},
+        "/api/calibration/recipes/{recipe_id}": {"get": {"summary": "Recipe detail and revisions"}},
+        "/api/calibration/recipes/{recipe_id}/revoke": {"post": {"summary": "Idempotent recipe revocation"}},
+        "/api/calibration/requests": {
+            "post": {"summary": "Submit/freeze a reproducible product request "
+                                "(stable id, raw shots + explicit cal frame/rev each, recipe id/rev; idempotent)"},
+            "get": {"summary": "List product requests (filter status)"}},
+        "/api/calibration/requests/{request_id}": {"get": {"summary": "Request status, frozen provenance, attempts and products"}},
+        "/api/calibration/requests/{request_id}/cancel": {"post": {"summary": "Admin-cancel a not-started request"}},
+        "/api/calibration/requests/{request_id}/retry": {"post": {"summary": "Re-queue a failed request (frozen provenance unchanged)"}},
+        "/api/calibration/requests/{request_id}/fail": {"post": {"summary": "Worker: report a retryable failure"}},
+        "/api/calibration/requests/{request_id}/product": {"post": {"summary": "Worker: stream finished product (hash-verified atomic commit)"}},
+        "/api/calibration/requests/{request_id}/product/content": {"get": {"summary": "Download the latest product for a request"}},
+        "/api/calibration/worker/claim": {"post": {"summary": "Worker: atomically claim one queued request"}},
+        "/api/calibration/products": {"get": {"summary": "List committed product versions"}},
+        "/api/calibration/products/{product_id}": {"get": {"summary": "One product version with full provenance manifest"}},
+        "/api/calibration/products/{product_id}/content": {"get": {"summary": "Download verified product bytes"}},
+        "/api/calibration/diff": {"get": {"summary": "Explain differences between two products (?a=&b=)"}},
+        "/api/calibration/overview": {"get": {"summary": "Calibration/product subsystem counts"}},
     },
 }
 
@@ -915,12 +1145,42 @@ class ApiHandler(BaseHTTPRequestHandler):
                         meta, LimitedReader(self.rfile, length), length)
                     self._send(status, {"ok": True, "archive": view, **view})
                     return
+                # Streaming worker product upload (hash-verified commit).
+                pup = match_product_upload_path(method, path)
+                if pup is not None and "json" not in ctype:
+                    length = int(self.headers.get("Content-Length") or -1)
+                    if length < 0:
+                        raise CalibrationError(411, "length_required",
+                                               "Content-Length is required")
+                    flat_q = {k: v[0] if isinstance(v, list) and v else v
+                              for k, v in query.items()}
+                    worker_id = str(flat_q.get("worker_id")
+                                    or self.headers.get("X-Worker-Id")
+                                    or "anonymous-worker")
+                    sha = flat_q.get("sha256") or self.headers.get("X-Content-Sha256")
+                    view = self.service.calibration.complete_request(
+                        pup["request_id"], worker_id,
+                        LimitedReader(self.rfile, length), length,
+                        declared_sha256=sha)
+                    self._send(200, {"ok": True, "request": view, **view})
+                    return
 
             # Streaming raw-frame download (hash-verified before responding).
             if method == "GET":
                 key = match_download_path(method, path)
                 if key is not None:
                     res = self.service.archives.open_content(key)
+                    self.send_response(200)
+                    for k, v in res["headers"].items():
+                        self.send_header(k, v)
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    for chunk in res["chunks"]:
+                        self.wfile.write(chunk)
+                    return
+                pkey = match_product_download_path(method, path)
+                if pkey is not None:
+                    res = self.service.calibration.open_product_content(pkey)
                     self.send_response(200)
                     for k, v in res["headers"].items():
                         self.send_header(k, v)

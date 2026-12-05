@@ -214,8 +214,8 @@ def main() -> int:
           "bridge item is 18 arcsec from each cluster")
 
     st, h = c.get("/health")
-    check(st == 200 and h["status"] == "ok" and h["version"] == "1.2.0",
-          "center health reports v1.2.0")
+    check(st == 200 and h["status"] == "ok" and h["version"] == "1.3.0",
+          "center health reports v1.3.0")
     st, ov = c.get("/api/transient/overview")
     check(st == 200 and ov["match"]["max_separation_arcsec"] == 30.0
           and ov["match"]["max_time_gap_sec"] == 120.0,

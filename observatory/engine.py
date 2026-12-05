@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from . import model as M
 from . import timeutil as tu
 from .archive import ArchiveService
+from .calibration import CalibrationService
 from .storage import Store, new_id
 from .transient import TransientService
 
@@ -468,6 +469,12 @@ class ObservatoryService:
         # database and the same process lock; QC result补报 flows through
         # report_result and then re-runs transient recognition.
         self.transients = TransientService(self.store)
+        # Reproducible calibrated data-product layer (v1.3): calibration
+        # frames, versioned recipes, frozen product requests and the
+        # independently-restartable worker's claim/commit API.  Product bytes
+        # live under <archive-root>/products and are content-addressed.
+        self.calibration = CalibrationService(
+            self.store, self.archives)
         self._last_objective: Dict[str, Any] = {}
 
     def close(self) -> None:
@@ -1064,6 +1071,7 @@ class ObservatoryService:
             "active_shots": view["active_shots"],
             "objective": view["objective"],
             "archive": self.archives.summary(),
+            "calibration": self.calibration.overview(),
         }
 
     def startup_reconcile(self) -> Dict[str, Any]:

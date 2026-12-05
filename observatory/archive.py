@@ -1532,3 +1532,59 @@ class ArchiveService:
             "decommission": ({"site_id": dec["site_id"], "state": dec["state"]}
                              if dec and dec["state"] != "done" else None),
         }
+
+    def heal_copy(self, key: str, site_id: str, data: bytes) -> dict:
+        """Restore a verified object/copy on a site after on-disk damage.
+
+        Used by operators (and the recovery tests) when a previously good site
+        object has been corrupted or removed underneath the service.  The
+        supplied bytes must match the archive digest; the object is written
+        atomically and the logical copy is re-admitted only after verification.
+        """
+        arch = self._archive_by_key(key)
+        if not arch:
+            raise ArchiveError(404, "archive_not_found", f"unknown archive {key}")
+        site = self._site(site_id)
+        if not site:
+            raise ArchiveError(404, "site_not_found", f"unknown site {site_id}")
+        if not _isdir(site["root_dir"]):
+            raise ArchiveError(409, "site_unreachable",
+                               f"site {site_id} directory is not reachable")
+        if hashlib.sha256(data).hexdigest() != arch["sha256"] or \
+                len(data) != int(arch["size_bytes"]):
+            raise ArchiveError(422, "checksum_mismatch",
+                               "healing bytes do not match the archive digest")
+        sha = arch["sha256"]
+        size = int(arch["size_bytes"])
+        os.makedirs(_objects_dir(site["root_dir"]), exist_ok=True)
+        os.makedirs(_tmp_dir(site["root_dir"]), exist_ok=True)
+        final = _object_path(site["root_dir"], sha)
+        if not (os.path.isfile(final) and _hash_file(final, size) == sha):
+            tmp = os.path.join(_tmp_dir(site["root_dir"]),
+                               f"{sha}.{new_id('tmp')[4:]}.part")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, final)
+        ts = _now()
+        with self.store.transaction(immediate=True):
+            self.store.execute(
+                "INSERT OR IGNORE INTO site_objects(site_id,sha256,size_bytes,"
+                "state,created_at,updated_at) VALUES(?,?,?,'present',?,?)",
+                (site_id, sha, size, ts, ts))
+            self.store.execute(
+                "UPDATE site_objects SET state='present',updated_at=? "
+                "WHERE site_id=? AND sha256=?", (ts, site_id, sha))
+            self.store.execute(
+                "INSERT OR IGNORE INTO archive_copies(archive_id,site_id,sha256,"
+                "size_bytes,state,origin,created_at,updated_at) "
+                "VALUES(?,?,?,?,'verified','upload',?,?)",
+                (arch["archive_id"], site_id, sha, size, ts, ts))
+            self.store.execute(
+                "UPDATE archive_copies SET state='verified',updated_at=? "
+                "WHERE archive_id=? AND site_id=?",
+                (ts, arch["archive_id"], site_id))
+        self.store.log_event("archive_copy_healed", arch["archive_id"],
+                             {"site_id": site_id})
+        return self.archive_view(arch["archive_id"])

@@ -25,6 +25,18 @@ continue/merge/split 谱系的有序变更，旧告警按编号永久可查、�
 回放历史给出“继续跟哪一支 / 应停止”，一次中断即永久停止、重新合格须另登。
 详见[瞬变告警与站点跟进交接](#瞬变告警与站点跟进交接v12)。
 
+v1.3 新增**可复现校准数据产品**服务：管理员把已完成且能从归档校验取回的
+快门登记为带修订号的校准帧（类型、滤镜、设备、适用实际开始时间区间，登记/
+撤销幂等且保留历史）；研究员用稳定请求编号、原始快门列表、配方标识及参数、
+并为每个原始快门显式指定一个校准帧编号与修订号来生成可下载数据产品。
+中心受理时即**冻结**校准帧与配方修订：相同请求与配方版本重复提交返回同一
+产品版本，改动输入/校准帧/配方一律拒绝；之后撤销只阻止新请求，不改写已
+受理请求的来源。处理由**可独立重启的本地处理入口**完成，失败可重试、绝不
+留下半个可下载产品，产品按 SHA-256 内容寻址、保存完整来源清单，全部历史
+版本可查、可解释差异，归档损坏、中心重启、重复提交、写入中断都不会产生
+错误的成功结果或重复占用空间。详见
+[可复现校准数据产品（v1.3）](#可复现校准数据产品v13)。
+
 ## 快速启动
 
 ```bash
@@ -63,11 +75,14 @@ python3 tests/selftest.py          # 起真实子进程 + 临时 SQLite，80 项
 python3 tests/objective_check.py   # 排程求解器边界专项（分块/基数/双设备/范围许可，9 项）
 python3 tests/archive_selftest.py  # 原片归档/取回/撤站专项（含崩溃续跑，81 项）
 python3 tests/transient_selftest.py # 瞬变版本/归组/合并拆分/断线跟进/重启专项（94 项）
+python3 tests/calibration_selftest.py # 校准帧/配方/冻结请求/可复现产品/损坏恢复/重启专项（120 项）
 ./examples/archive_demo.sh         # 可复跑的 curl 小样：归档 -> 取回 -> 撤站全流程
 ./examples/transient_demo.sh       # 可复跑小样：两告警合并再拆分，断线站点已有跟进的处置
+./examples/calibration_demo.sh     # 可复跑小样：两原始快门同配方产品、校准帧修订新版本、幂等、损坏恢复、重启
 ```
 
-`make test` 依次运行以上四个自检；`make demo-transient` 运行瞬变小样；
+`make test` 依次运行以上五个自检；`make demo-transient` 运行瞬变小样、
+`make demo-calibration` 运行校准数据产品小样；
 `make compile` 编译全部模块与测试。
 
 ## 时间与数值约定
@@ -639,6 +654,182 @@ C 无后继结束、跟进 `should_stop` → 质检恢复产生新告警 C2，�
 另登 FU-DEMO-2 跟随 C2 → 重启中心后站点续同步不重复。脚本末尾带关键
 断言，任何一环语义不符都会以非零码失败。
 
+## 可复现校准数据产品（v1.3）
+
+研究员把**已经完成并可取回**的原始快门，结合管理员登记的校准帧和一份版本化
+处理配方，生成可下载、可复现、来源完整的数据产品。该层与排程、实拍、瞬变、
+原片归档共用同一个 SQLite 库、同一把进程锁和同一套 JSON/时间约定，**仍然只
+依赖 Python 3.11 标准库**；既有的排程、快门、归档与瞬变入口全部保留，原始
+快门与校准帧的可校验取回都建立在[原片归档服务](#原片归档取回与撤站)之上。
+
+### 领域模型与关键不变量
+
+**校准帧（calibration frame）。** 管理员按 `cal_frame_id` 登记，每条修订绑定
+一个**已完成（`completed`）且当前能从归档服务校验取回**的快门，并记录校准
+类型（`bias/dark/flat/arc/science/calibration`）、滤镜、设备和**适用的实际
+开始时间闭区间** `[valid_start, valid_end]`。
+
+- 登记是修订化的：内容指纹（快门/类型/滤镜/设备/区间）相同的重复登记
+  **幂等返回原修订**，不产生新修订；内容变化生成下一个单调递增修订号；
+  显式指定已存在修订号但内容不同 → `409 revision_content_conflict`，
+  跳号 → `409 non_monotonic_revision`；全部修订永久保留、可逐修订查询。
+- 快门未完成 `409 shot_not_completed`、未归档 `409 shot_not_archived`、
+  归档副本当前全部校验失败 `410 calibration_frame_unverifiable`。
+- 撤销幂等：可撤销单个修订或整帧（`POST .../revoke`），重复撤销返回
+  `idempotent:true`。**撤销只阻止新请求**；已受理请求冻结的修订不受影响、
+  仍可处理与下载。
+
+**配方（recipe）。** 按 `recipe_id` 登记 `kind` + 参数对象。参数先经确定性
+契约（`observatory/recipes.py` 的 `RECIPE_SPECS`）校验，未知参数/类型错误
+直接 `400`，避免拼写错误悄悄改变产品；`(kind, 规范化参数)` 的指纹相同则
+幂等回到同一修订，参数变化生成新修订，旧修订冻结、永久可用。
+
+**产品请求（product request）。** 请求体给出研究员自有的稳定 `request_id`、
+`recipe_id` + `recipe_revision`、原始快门列表，并**为每个原始快门显式指定
+一个 `cal_frame_id` + `cal_revision`**。受理时中心逐条校验并冻结：
+
+- 原始快门与校准帧快门都必须 `completed` 且归档帧当前可校验取回（
+  `410 raw_frame_unverifiable` / `calibration_frame_unverifiable`）；
+- 校准帧修订须为 `active`（已撤销 → `409 calibration_revoked`）；
+- 覆盖关系：被校准快门的**实际开始时刻**落在适用区间内（
+  `409 calibration_window_mismatch`），且设备一致（
+  `calibration_device_mismatch`）、滤镜一致（校准帧滤镜非空时，
+  `calibration_filter_mismatch`）；
+- 受理后把配方修订、每个输入的校准帧修订与解析结果写入不可变 `frozen`
+  快照。相同 `(request_id, 配方, 输入校准选择)` 重复提交**幂等返回原结果**
+  （即使此后相关修订被撤销或归档暂时损坏，也不会重新校验已冻结来源）；
+  同一 `request_id` 改任何输入/校准帧/配方 → `409 request_conflict`。
+
+**请求状态机**：`queued → processing → succeeded / failed`，另有
+`cancelled`。管理员可取消**尚未开始**的请求（`.../cancel`，幂等）；
+`processing`/`succeeded` 不可取消但始终可查；`failed` 可用 `.../retry`
+回到队列，冻结来源不变、追加一条尝试记录。
+
+**处理与提交（worker）。** 本地处理入口（`observatory/product_cli` /
+`examples/product_worker.py`）是**独立进程**，在自有 `--state-dir` 的 SQLite
+里持久化运行记录，可随时杀掉重启：
+
+1. `claim` 原子认领一个 `queued` 请求（中心用 `BEGIN IMMEDIATE` 串行化，
+   多个 worker 绝不会重复认领同一请求），获得带租约（lease）的处理权；
+2. 逐个下载原始帧与校准帧，**每帧按归档 SHA-256 校验**，任一帧无完好副本
+   即失败（`no_intact_copy` / `frame_verification_failed`），绝不用错数据
+   产出“成功”；
+3. 用冻结的配方修订对这些字节做**确定性**处理（`recipes.run_recipe`）：
+   相同输入字节 + 相同配方参数必然得到字节相同、带自描述信封的产品；
+4. 以 octet-stream 回传，中心先写临时文件、复核长度与 SHA-256，再
+   `fsync` + 原子改名到**按摘要内容寻址**的最终路径（同摘要只占一份空间），
+   最后才把请求置为 `succeeded`。摘要不符 `422 checksum_mismatch`、长度不符
+   `422 incomplete_product`，失败不留任何可下载产品、请求回到可重试状态。
+
+**产品与来源。** 成功后保存内容 SHA-256、字节大小、输入快门、实际采用的
+校准帧（含各自归档摘要、类型/滤镜/设备/适用区间）与配方参数，构成不可变
+来源清单（manifest，自身带 `manifest_digest`）。所有历史版本均可
+`GET /api/calibration/products` 查询；用新配方/新校准修订另建的产品可通过
+`GET /api/calibration/diff?a=&b=` 说明差异（配方是否变化、原始快门是否变化、
+哪些校准帧选择变化、内容是否变化）。已成功产品及其来源**永不被新修订改写**。
+
+**崩溃与恢复。** 中心启动时 `recover()`：把 `staging` 但最终文件已校验存在
+的产品补登记为 `complete` 并收尾请求；无最终文件的暂存行删除、请求回到
+`queued`；租约过期（worker 死亡）的 `processing` 请求回到队列并把进行中的
+尝试记为 `worker_lost`；清理孤儿 `.part` 临时文件。内容寻址 + 原子提交保证
+写入中断后重试不会产生错误成功，也不会重复占用磁盘。
+
+### 中心 HTTP 接口（`/api/calibration`）
+
+错误形态与全站一致：`{"error":{"code","message","status",...}}`。除产品字节
+用 octet-stream 流式上传/下载外，其余均为 JSON。
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /api/calibration/frames` | 登记/幂等重登校准帧修订（完成+可校验取回的快门、类型/滤镜/设备/区间） |
+| `GET  /api/calibration/frames` | 校准帧列表（含逐修订历史与当前状态） |
+| `GET  /api/calibration/frames/{cal_frame_id}[?revision=N]` | 单帧详情与修订史 |
+| `POST /api/calibration/frames/{cal_frame_id}/revoke` | 幂等撤销某修订或整帧（只阻止新请求） |
+| `POST /api/calibration/recipes` | 登记版本化配方（新参数=新修订，相同指纹幂等） |
+| `GET  /api/calibration/recipes` / `.../{recipe_id}` | 配方列表/详情与修订史 |
+| `POST /api/calibration/recipes/{recipe_id}/revoke` | 幂等撤销配方修订 |
+| `POST /api/calibration/requests` | 提交并冻结产品请求（幂等；改动被 `409` 拒绝） |
+| `GET  /api/calibration/requests[?status=]` | 请求列表 |
+| `GET  /api/calibration/requests/{request_id}` | 状态、冻结来源、尝试史、全部产品版本 |
+| `POST /api/calibration/requests/{request_id}/cancel` | 管理员取消未开始请求 |
+| `POST /api/calibration/requests/{request_id}/retry` | 把失败请求重新入队（来源不变） |
+| `POST /api/calibration/requests/{request_id}/fail` | worker 上报可重试失败 |
+| `POST /api/calibration/requests/{request_id}/product` | worker octet-stream 回传成品（查询串/头带 `worker_id,sha256,size`，中心哈希校验后原子提交） |
+| `GET  /api/calibration/requests/{request_id}/product/content` | 下载该请求最新产品（流式、先校验） |
+| `POST /api/calibration/worker/claim` | worker 原子认领一个排队请求（带租约） |
+| `POST /api/calibration/worker/heartbeat` | worker 续租（非属主 `409 not_lease_owner`） |
+| `GET  /api/calibration/products[?request_id=]` | 全部（或某请求的）产品版本 |
+| `GET  /api/calibration/products/{product_id}` | 单版本产品与完整 manifest |
+| `GET  /api/calibration/products/{product_id}/content` | 下载校验通过的产品字节 |
+| `GET  /api/calibration/diff?a=&b=` | 解释两个产品版本的差异 |
+| `GET  /api/calibration/overview` | 校准帧/配方/请求/产品计数 |
+| `POST /api/archives/{archive_id}/heal/{site_id}` | 用与摘要相符的字节修复某站点损坏副本（恢复后即可重试） |
+
+调用示例：
+
+```bash
+# 1) 登记校准帧（快门 sh_cal 已完成且已归档、两副本可校验）
+curl -s -X POST localhost:8000/api/calibration/frames -H 'Content-Type: application/json' -d '{
+  "cal_frame_id":"CF-1","shot_id":"sh_cal","cal_type":"flat","filter":"R",
+  "device_id":"dev-1",
+  "valid_start":"2026-12-05T18:00:00Z","valid_end":"2026-12-05T22:00:00Z"}'
+
+# 2) 登记配方（新参数即新修订）
+curl -s -X POST localhost:8000/api/calibration/recipes -H 'Content-Type: application/json' -d '{
+  "recipe_id":"RP","kind":"calibration_pipeline",
+  "params":{"combine":"subtract","scale":2,"offset":1}}'
+
+# 3) 提交请求：每个原始快门显式给校准帧编号+修订号
+curl -s -X POST localhost:8000/api/calibration/requests -H 'Content-Type: application/json' -d '{
+  "request_id":"REQ-1","recipe_id":"RP","recipe_revision":1,
+  "inputs":[
+    {"shot_id":"sh_raw_1","cal_frame_id":"CF-1","cal_revision":1},
+    {"shot_id":"sh_raw_2","cal_frame_id":"CF-2","cal_revision":1}]}'
+
+# 4) 独立进程的本地 worker 认领、校验取回、确定性处理并回传
+python3 examples/product_worker.py init --state-dir /tmp/w1 --center http://127.0.0.1:8000
+python3 examples/product_worker.py work --state-dir /tmp/w1 --json
+
+# 5) 下载并核对摘要；查询来源；比较两个版本
+curl -s -OJ "localhost:8000/api/calibration/requests/REQ-1/product/content"
+curl -s localhost:8000/api/calibration/requests/REQ-1
+curl -s "localhost:8000/api/calibration/diff?a=prd_old&b=prd_new"
+```
+
+### 可独立重启的本地处理入口
+
+`examples/product_worker.py`（等价 `python3 -m observatory.product_cli`）的每个
+子命令都是独立进程，共享 `--state-dir/product-worker.sqlite3`（配置、处理
+运行记录），杀掉/重启不丢状态。所有中心通信为同步 JSON/HTTP；持久化的
+`link offline`（或环境变量 `WORKER_LINK=offline`）模拟断网：断网时网络调用
+在本地直接失败、不会产生任何成功结果，恢复后重新 `work` 即可。
+
+```bash
+python3 examples/product_worker.py init   --state-dir /tmp/w1 --center http://127.0.0.1:8000 [--worker-id w1]
+python3 examples/product_worker.py work   --state-dir /tmp/w1 [--max-jobs N] --json  # 处理 N 个（0=抽空队列）
+python3 examples/product_worker.py loop   --state-dir /tmp/w1 --max-seconds 5         # 限时持续处理
+python3 examples/product_worker.py claim  --state-dir /tmp/w1 --json                  # 只认领不处理
+python3 examples/product_worker.py link   --state-dir /tmp/w1 offline|online          # 持久断线开关
+python3 examples/product_worker.py runs   --state-dir /tmp/w1 --json                  # 本地处理运行史
+python3 examples/product_worker.py status --state-dir /tmp/w1 --json
+```
+
+### 可复跑小样与专项自检
+
+```bash
+./examples/calibration_demo.sh         # 全新临时目录、自动选端口；约十几秒
+PORT=8021 ./examples/calibration_demo.sh
+python3 tests/calibration_selftest.py  # 120 项：真实中心子进程 + worker 多进程 + 重启
+make test                              # 五个自检全套
+```
+
+小样完整演示：两张原始快门用同一配方生成产品（下载核对 SHA-256、重复处理不
+产生重复产品/文件）→ 校准帧出新修订、配方出新修订后另建新产品并由 `diff`
+说明差异、旧产品字节不变 → 撤销校准帧后已成功产品与冻结来源不变、新请求被
+阻止 → 归档副本损坏时 worker 校验失败且无半个产品，`heal` 修复后 `retry`
+成功 → 重启中心后状态/来源/产品字节保留、重复请求仍幂等。脚本末尾带关键
+断言，任一语义不符即以非零码失败。
+
 ## 目录结构
 
 ```
@@ -647,7 +838,7 @@ C 无后继结束、跟进 `should_stop` → 质检恢复产生新告警 C2，�
 ├── main.py                # 兼容 python main.py
 ├── app.py                 # WSGI application（observatory.wsgi:application）
 ├── run.sh                 # 环境变量驱动的启动脚本
-├── Makefile               # run / test / compile / clean / demo-archive / demo-transient
+├── Makefile               # run / test / compile / clean / demo-archive / demo-transient / demo-calibration
 ├── requirements.txt        # 仅标准库，无第三方依赖
 ├── README.md
 ├── observatory/
@@ -655,9 +846,13 @@ C 无后继结束、跟进 `should_stop` → 质检恢复产生新告警 C2，�
 │   ├── __main__.py        # python -m observatory
 │   ├── server.py          # ThreadingHTTPServer 启动与参数
 │   ├── api.py             # 路由、JSON 适配、别名、流式上传/下载、OpenAPI、HTTP Handler
-│   ├── wsgi.py            # WSGI 适配器（含流式归档接口）
+│   ├── wsgi.py            # WSGI 适配器（含流式归档与数据产品接口）
 │   ├── engine.py          # 业务服务 + 字典序排程求解器 + 事务操作（结果补报后联动瞬变认定）
-│   ├── archive.py         # 原片归档/取回/撤站：站点额度、去重、全局安置规划、崩溃恢复
+│   ├── archive.py         # 原片归档/取回/撤站/副本 heal：站点额度、去重、全局安置规划、崩溃恢复
+│   ├── calibration.py     # 校准帧/配方修订、冻结产品请求、worker 认领/原子提交、来源清单、崩溃恢复
+│   ├── recipes.py         # 确定性处理配方（相同输入字节+参数 => 字节相同的产品信封）
+│   ├── product_worker.py  # 本地处理进程：独立 SQLite、逐帧校验取回、确定性处理、回传提交、断线开关
+│   ├── product_cli.py     # 本地处理入口（python -m observatory.product_cli）
 │   ├── transient.py       # 瞬变测项版本、30″/120s 归组、告警快照/变更/谱系、站点 feed、跟进回放
 │   ├── site_agent.py      # 本地站点模拟器：独立 SQLite 持久状态、同步 HTTP、断线开关、跟进状态机
 │   ├── site_cli.py        # 站点模拟入口（python -m observatory.site_cli）
@@ -667,12 +862,15 @@ C 无后继结束、跟进 `should_stop` → 质检恢复产生新告警 C2，�
 ├── examples/
 │   ├── archive_demo.sh    # 可复跑 curl 小样（归档 -> 取回 -> 撤站）
 │   ├── transient_demo.sh # 可复跑小样（合并/拆分下断线站点跟进处置，含中心重启）
-│   └── site_sim.py        # 本地站点模拟 CLI 薄封装（examples/site_sim.py ...）
+│   ├── calibration_demo.sh # 可复跑小样（同配方产品、校准帧修订新版本、幂等、损坏恢复、重启）
+│   ├── site_sim.py        # 本地站点模拟 CLI 薄封装（examples/site_sim.py ...）
+│   └── product_worker.py  # 本地数据产品处理入口薄封装（examples/product_worker.py ...）
 └── tests/
     ├── selftest.py          # 80 项端到端规则断言（自起服务+临时库+重启）
     ├── objective_check.py  # 排程优化器边界专项（9 项）
     ├── archive_selftest.py # 原片归档/取回/撤站断言（含崩溃续跑，81 项）
-    └── transient_selftest.py # 瞬变/站点/跟进 94 项断言（中心子进程 + 站点 CLI 多进程 + 重启）
+    ├── transient_selftest.py # 瞬变/站点/跟进 94 项断言（中心子进程 + 站点 CLI 多进程 + 重启）
+    └── calibration_selftest.py # 校准帧/配方/冻结请求/可复现产品/损坏恢复/重启 120 项断言
 ```
 
 ## 实现说明
@@ -687,6 +885,14 @@ C 无后继结束、跟进 `should_stop` → 质检恢复产生新告警 C2，�
 - 原片存储按 `(站点, 内容摘要)` 建物理对象、按 `(归档, 站点)` 建逻辑副本；
   额度在「预留副本」事务内检查并记账，归档上传与撤站搬迁共享同一本账；
   撤站安置用「最受约束优先 + 前向检查」的回溯搜索求整体可行解。
+- 校准数据产品层（`cal_*`/`recipe_*`/`product_*` 表）与其余服务同库同锁：
+  校准帧与配方修订用规范化 JSON 指纹保证「相同内容=同一修订、幂等登记」；
+  产品请求在受理事务内把校准帧/配方修订冻结进不可变快照，重复提交在任何
+  重新校验之前按指纹短路返回原结果，故撤销或归档暂损都不影响已受理请求；
+  worker 认领用 `BEGIN IMMEDIATE` 保证多进程不重复认领，产品先暂存、复核
+  SHA-256/长度后原子改名为内容寻址文件（同摘要全局只占一份），再置成功，
+  启动恢复把过期租约/半截暂存统一收敛，失败可重试且无半个可下载产品；
+  确定性配方（`recipes.py`）使产品摘要成为冻结输入与配方参数的纯函数。
 - 瞬变层的测项/告警/变更/谱系/站点/跟进全部落在同一 SQLite 库的
   `tr_*` 表中，写路径经 `BEGIN IMMEDIATE` 与进程锁串行化；归组用
   并查集 + haversine（RA 差折叠跨零），告警身份由「依据指纹」决定，
